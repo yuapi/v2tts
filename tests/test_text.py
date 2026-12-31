@@ -15,6 +15,7 @@ from ttsbot.text import CUT_NOTICE, MAX_CHARS, speakable
     ('||첫 줄\n둘째 줄|| 끝', '끝'),
     ('||https://example.com/비밀||', ''),
     ('ㅋㅋㅋㅋㅋㅋ', '크크'),
+    ('ㅋ' * 200, '크크'),
     ('ㅎㅎㅎㅎ', '흐흐'),
     ('ㅋㅎㅋㅎㅋㅎㅋㅎ', '크크 흐흐'),
     ('ㅠㅠㅜㅜ', '흑흑'),

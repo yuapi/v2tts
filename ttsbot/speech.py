@@ -157,7 +157,7 @@ class Cache:
 
 
 class Speech:
-    def __init__(self, engine: Engine, cache: Cache, *, timeout: float = 10, ffmpeg: str | None = None) -> None:
+    def __init__(self, engine: Engine, cache: Cache, *, timeout: float = 15, ffmpeg: str | None = None) -> None:
         self._engine = engine
         self._cache = cache
         self._timeout = timeout
