@@ -3,7 +3,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 
-MAX_CHARS = 100
+MAX_CHARS = 300
 CUT_NOTICE = '이하 생략'
 
 CODE_BLOCK = re.compile(r'```.*?```', re.S)
