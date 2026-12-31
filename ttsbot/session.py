@@ -17,6 +17,7 @@ EMPTY_SECONDS = 60
 TICK_SECONDS = 5
 # 라이브러리가 스스로 다시 연결할 시간을 준 뒤 새로 연결한다.
 STUCK_SECONDS = 60
+ENCRYPTION_SECONDS = 5
 
 
 class OpusSource(discord.AudioSource):
@@ -37,6 +38,12 @@ class VoiceLink(discord.VoiceClient):
     """사람이 봇을 내보낸 것과 연결이 끊긴 것을 구분한다. 내보냈으면 스스로 다시 들어가지 않는다."""
 
     removed = False
+
+    @property
+    def ready(self) -> bool:
+        """종단간 암호화까지 준비됐는지. 그 전에 보낸 소리는 듣는 쪽에서 버려진다."""
+        state = self._connection
+        return self.is_connected() and (state.dave_protocol_version == 0 or state.can_encrypt)
 
     async def on_voice_state_update(self, data) -> None:
         if data['channel_id'] is None and not self._connection._expecting_disconnect:
@@ -137,14 +144,29 @@ class Session:
             while not self.link.is_connected():
                 await asyncio.sleep(0.5)
         link = self.link
+        await self._wait_encryption(link)
         loop = asyncio.get_running_loop()
         done = asyncio.Event()
-        link.play(source, after=lambda _error: loop.call_soon_threadsafe(done.set))
+
+        def after(error: Exception | None) -> None:
+            if error:
+                log.warning('재생 중 오류: %s', type(error).__name__)
+            loop.call_soon_threadsafe(done.set)
+
+        link.play(source, after=after)
         try:
             async with asyncio.timeout(source.seconds + CONNECT_TIMEOUT + 10):
                 await done.wait()
         finally:
             link.stop()
+
+    async def _wait_encryption(self, link: VoiceLink) -> None:
+        try:
+            async with asyncio.timeout(ENCRYPTION_SECONDS):
+                while not link.ready:
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            log.warning('음성 암호화가 준비되지 않아 소리가 안 들릴 수 있어요.')
 
     async def close(self) -> None:
         if self._closed:
