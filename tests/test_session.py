@@ -11,6 +11,7 @@ class FakeLink:
     def __init__(self, channel):
         self.channel, self.connected, self.removed, self.closed = channel, True, False, False
         self.after = None
+        self.ready = True
         channel.guild.voice_client = self
 
     def is_connected(self):
@@ -106,6 +107,30 @@ async def test_does_not_return_after_removed_by_person(world):
     world.s.link.removed = True
     await world.s.tick(0)
     assert world.ended and not world.opened
+
+
+async def test_play_waits_for_encryption(world, monkeypatch):
+    monkeypatch.setattr(module, 'OpusSource', lambda ogg: NS(seconds=1))
+    link = world.s.link
+    link.ready = False
+    task = asyncio.create_task(world.s.play(b''))
+    await asyncio.sleep(0.1)
+    assert link.after is None
+    link.ready = True
+    await asyncio.sleep(0.1)
+    link.after(None)
+    await asyncio.wait_for(task, 1)
+
+
+def test_davey_matches_discord_py():
+    """davey 0.2 는 prepare_transition 을 불러 줘야 키가 바뀐다. 부르지 않는 discord.py 와 쓰면 무음이 된다."""
+    import inspect
+
+    import davey
+    from discord import gateway
+
+    needs_call = hasattr(davey.DaveSession, 'prepare_transition')
+    assert not needs_call or 'prepare_transition' in inspect.getsource(gateway)
 
 
 async def test_play_waits_for_end_and_stops_on_cancel(world, monkeypatch):
