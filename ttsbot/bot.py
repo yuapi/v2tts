@@ -8,14 +8,15 @@ from discord import app_commands
 from . import __version__
 from .config import Config, load
 from .prefs import Channels, Prefs
+from .server import VoiceServer
 from .session import Session, channel_problem
-from .speech import VOICES, Cache, Speech, make_engine
+from .speech import Cache, Speech, make_engine
 from .text import speakable
 
 log = logging.getLogger(__name__)
 PRIVACY = '채팅 내용은 음성으로 바꾸기 위해 Microsoft로 전송돼요.'
+PRIVACY_SERVER = '채팅 내용은 음성으로 바꾸기 위해 집 TTS 서버로 보내고, 서버가 안 되면 Microsoft로 전송돼요.'
 PERMISSIONS = discord.Permissions(view_channel=True, connect=True, speak=True)
-VOICE_NAMES = {voice: name for name, voice in VOICES.items()}
 
 
 def make_intents() -> discord.Intents:
@@ -65,7 +66,11 @@ class TTSBot(discord.Client):
         self.prefs = Prefs(config.data_dir / 'voices.json')
         self.channels = Channels(config.data_dir / 'channels.json')
         engine = make_engine(config.engine, config.azure_key, config.azure_region)
-        self.speech = Speech(engine, Cache(config.cache_dir, config.cache_bytes))
+        self.server = VoiceServer(config.tts_url, config.tts_key) if config.tts_url and config.tts_key else None
+        if config.tts_url and not config.tts_key:
+            log.warning('.env 에 TTS_KEY 가 없어서 목소리 서버를 쓰지 않아요.')
+        self.privacy = PRIVACY_SERVER if self.server else PRIVACY
+        self.speech = Speech(engine, Cache(config.cache_dir, config.cache_bytes), self.server)
         self.sessions: dict[int, Session] = {}
         self._locks: dict[int, asyncio.Lock] = {}
         add_commands(self)
@@ -74,6 +79,8 @@ class TTSBot(discord.Client):
         return self._locks.setdefault(guild_id, asyncio.Lock())
 
     async def setup_hook(self) -> None:
+        if self.server:
+            self.server.start()
         await self.tree.sync()
 
     async def on_ready(self) -> None:
@@ -111,7 +118,17 @@ class TTSBot(discord.Client):
     async def close(self) -> None:
         for guild_id in list(self.sessions):
             await self.leave(guild_id)
+        if self.server:
+            await self.server.close()
         await super().close()
+
+
+def voice_label(bot: TTSBot, voice_id: str) -> str:
+    """지금 실제로 읽는 목소리. 서버를 못 쓰면 고른 것과 상관없이 선희다."""
+    if not bot.server:
+        return '선희'
+    name = bot.server.voice_name(voice_id) or ('고른 목소리' if voice_id else '기본 목소리')
+    return name if bot.server.ready else f'{name}(지금은 목소리 서버가 안 돼서 선희로 읽어요)'
 
 
 def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
@@ -125,9 +142,9 @@ def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
         note = channel_problem(user.voice.channel) or '지금 글을 쓰면 읽어 줄 수 있어요.'
     return '\n'.join([
         f'읽을 채널: {f"<#{channel_id}>" if channel_id else "없음"}',
-        f'내 목소리: {VOICE_NAMES[voice]}, 빠르기 {rate:+d}%',
+        f'내 목소리: {voice_label(bot, voice)}, 빠르기 {rate:+d}%',
         note,
-        PRIVACY,
+        bot.privacy,
     ])
 
 
@@ -148,7 +165,7 @@ def add_commands(bot: TTSBot) -> None:
             return
         bot.channels.set(interaction.guild_id, target.id)
         await interaction.response.send_message(
-            f'이제 {target.mention}에 올라오는 글을, 글 쓴 사람이 있는 음성 채널로 가서 읽을게요.\n{PRIVACY}')
+            f'이제 {target.mention}에 올라오는 글을, 글 쓴 사람이 있는 음성 채널로 가서 읽을게요.\n{bot.privacy}')
 
     @tree.command(name='채널해제', description='읽을 채널 지정을 풀고 음성 채널에서 나가요.')
     @app_commands.guild_only()
@@ -162,6 +179,8 @@ def add_commands(bot: TTSBot) -> None:
     @tree.command(name='상태', description='읽을 채널과 내 목소리를 확인하고, 안 읽히는 이유를 알려줘요.')
     @app_commands.guild_only()
     async def status(interaction: discord.Interaction) -> None:
+        if bot.server:
+            await bot.server.voices_soon()
         await interaction.response.send_message(status_text(bot, interaction.guild, interaction.user), ephemeral=True)
 
     @tree.command(name='퇴장', description='읽기를 멈추고 음성 채널에서 나가요.')
@@ -183,17 +202,32 @@ def add_commands(bot: TTSBot) -> None:
     @app_commands.guild_only()
     @app_commands.rename(voice='목소리', rate='빠르기')
     @app_commands.describe(voice='읽을 목소리', rate='빠르기(%). 0이 보통, 기본은 8이에요.')
-    @app_commands.choices(voice=[app_commands.Choice(name=n, value=v) for n, v in VOICES.items()])
     async def voice(
         interaction: discord.Interaction, voice: str | None = None, rate: app_commands.Range[int, -50, 100] | None = None,
     ) -> None:
+        voices = await bot.server.voices_soon() if bot.server else []
+        if voice is not None:
+            # 목록에서 고르지 않고 이름을 직접 쳐도 받는다.
+            chosen = next((v for v in voices if voice == v.id), None) or next((v for v in voices if voice == v.name), None)
+            if not chosen:
+                await interaction.response.send_message(
+                    '목록에 없는 목소리예요. 목록에서 골라 주세요.' if voices
+                    else '지금은 목소리 목록을 불러올 수 없어요. 잠시 뒤 다시 해 주세요.', ephemeral=True)
+                return
+            voice = chosen.id
         if voice is None and rate is None:
             current, speed = bot.prefs.get(interaction.user.id)
-            text = f'지금 목소리는 {VOICE_NAMES[current]}, 빠르기는 {speed:+d}%예요.'
+            text = f'지금 목소리는 {voice_label(bot, current)}, 빠르기는 {speed:+d}%예요.'
         else:
             current, speed = bot.prefs.set(interaction.user.id, voice, rate)
-            text = f'앞으로 {VOICE_NAMES[current]} 목소리, 빠르기 {speed:+d}%로 읽을게요.'
+            text = f'앞으로 이렇게 읽을게요. 목소리: {voice_label(bot, current)}, 빠르기: {speed:+d}%'
         await interaction.response.send_message(text, ephemeral=True)
+
+    @voice.autocomplete('voice')
+    async def voice_choices(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
+        voices = await bot.server.voices_soon() if bot.server else []
+        return [app_commands.Choice(name=v.name[:100], value=v.id)
+                for v in voices if typed.casefold() in v.name.casefold()][:25]
 
     @tree.error
     async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
