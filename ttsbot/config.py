@@ -23,6 +23,7 @@ class Config:
     engine: str = 'edge'
     tts_url: str = ''
     tts_key: str = field(default='', repr=False)
+    tts_default_voice: str = ''
     azure_key: str = field(default='', repr=False)
     azure_region: str = ''
     cache_bytes: int = 100 * 1024 * 1024
@@ -37,6 +38,7 @@ def load(path: Path = ROOT / '.env') -> Config:
         engine=env.get('TTS_ENGINE') or 'edge',
         tts_url=env.get('TTS_URL', ''),
         tts_key=env.get('TTS_KEY', ''),
+        tts_default_voice=env.get('TTS_DEFAULT_VOICE', ''),
         azure_key=env.get('AZURE_SPEECH_KEY', ''),
         azure_region=env.get('AZURE_SPEECH_REGION', ''),
         cache_bytes=int(env.get('CACHE_MB') or 100) * 1024 * 1024,
