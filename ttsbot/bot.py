@@ -68,7 +68,9 @@ class TTSBot(discord.Client):
         self.prefs = Prefs(config.data_dir / 'voices.json')
         self.channels = Channels(config.data_dir / 'channels.json')
         engine = make_engine(config.engine, config.azure_key, config.azure_region)
-        self.server = VoiceServer(config.tts_url, config.tts_key) if config.tts_url and config.tts_key else None
+        self.server = None
+        if config.tts_url and config.tts_key:
+            self.server = VoiceServer(config.tts_url, config.tts_key, config.tts_default_voice)
         if config.tts_url and not config.tts_key:
             log.warning('.env 에 TTS_KEY 가 없어서 목소리 서버를 쓰지 않아요.')
         self.privacy = PRIVACY_SERVER if self.server else PRIVACY
