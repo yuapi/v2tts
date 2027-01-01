@@ -24,5 +24,5 @@ edge-tts가 막히면 `.env`에서 `TTS_ENGINE=azure`로 바꾸고 Azure 키와 
 
 ## 구조
 
-- `text.py` 읽는 규칙 · `reader.py` 대기열 · `server.py` TTS 서버 · `speech.py` 음성 만들기·폴백·저장
+- `text.py` 읽는 규칙 · `reader.py` 대기열 · `server.py` TTS 서버 · `speech.py` 음성 만들기·폴백·저장 · `sound.py` 만드는 대로 재생할 소리
 - `session.py` 음성 연결과 재연결 · `bot.py` 디스코드 명령 · `prefs.py` 사람별 목소리와 서버별 읽을 채널
