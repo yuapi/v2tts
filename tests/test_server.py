@@ -174,8 +174,22 @@ async def test_command_list_survives_outage(rig):
     await server.voices()
     await fake.down()
     server._voices_at = float('-inf')
-    assert [v.id for v in await server.voices_soon()] == ['a', 'b']
-    assert server.voice_name('b') == '나' and server.voice_name('') == '가'
+    assert await server.voices_soon() == []  # 고를 수는 없지만 이름은 보여 줄 수 있다
+    assert server.find('b').name == '나' and server.find('').name == '가'
+    assert not server.gone('b') and not server.gone('') and server.gone('c')
+
+
+async def test_server_changes_show_up_without_restart(rig, monkeypatch):
+    fake, _, server, speech = rig
+    monkeypatch.setattr('ttsbot.server.PICK_SECONDS', 0)
+    assert await speech.get('글', 'a', 8) == b'wav:a'
+    fake.voices = [{**VOICES[0], 'name': '새 이름', 'description': '밝고  따뜻함'}, VOICES[1],
+                   {'id': 'c', 'name': '다', 'description': '긴 설명 ' * 20, 'default': False}]
+    labels = [v.label for v in await server.voices_soon()]
+    assert labels[:2] == ['새 이름 · 밝고 따뜻함', '나'] and labels[2].endswith('…') and len(labels[2]) < 50
+    assert await speech.get('글', 'c', 8) == b'wav:c'
+    await speech.get('글', 'a', 8)
+    assert [s['voice'] for s in fake.spoken] == ['a', 'c', 'a']  # 바뀐 목소리는 저장해 둔 음성을 쓰지 않는다
 
 
 async def test_wav_speed():

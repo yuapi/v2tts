@@ -17,7 +17,10 @@ RECHECK_SECONDS = 30
 SPEECH_TIMEOUT = 30
 CONNECT_TIMEOUT = 3
 SHORT_TIMEOUT = 5
+# 목소리는 언제든 늘거나 바뀐다. 읽을 때는 1분, 고를 때는 글자를 치는 동안만 같은 목록을 쓴다.
 LIST_SECONDS = 60
+PICK_SECONDS = 5
+DESCRIPTION_LIMIT = 40
 
 
 class ServerError(Exception):
@@ -37,6 +40,15 @@ class Voice:
     id: str
     name: str
     default: bool = False
+    description: str = ''
+
+    @property
+    def label(self) -> str:
+        """사용자에게 보여 줄 말. id 는 넣지 않는다."""
+        text = ' '.join(self.description.split())
+        if len(text) > DESCRIPTION_LIMIT:
+            text = text[:DESCRIPTION_LIMIT - 1].rstrip() + '…'
+        return f'{self.name} · {text}' if text else self.name
 
 
 def error_code(body: bytes) -> str:
@@ -125,12 +137,12 @@ class VoiceServer:
             raise UnknownVoice('http 400 unknown_voice')
         raise ServerError(f'http {status} {code}'.strip())
 
-    async def voices(self, refresh: bool = False) -> list[Voice]:
-        if not refresh and time.monotonic() - self._voices_at < LIST_SECONDS:
+    async def voices(self, max_age: float = LIST_SECONDS) -> list[Voice]:
+        if time.monotonic() - self._voices_at < max_age:
             return self._voices
         body = await self._call('GET', '/v1/audio/voices', SHORT_TIMEOUT)
         try:
-            found = [Voice(v['id'], v['name'], v.get('default') is True) for v in json.loads(body)['voices']]
+            found = [Voice(str(v['id']), str(v['name']), v.get('default') is True, str(v.get('description') or '')) for v in json.loads(body)['voices']]
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ServerError('목소리 목록 형식이 달라요') from None
         if found:  # 켜지는 중의 빈 목록은 저장하지 않는다.
@@ -138,25 +150,28 @@ class VoiceServer:
         return found
 
     async def voices_soon(self) -> list[Voice]:
-        """디스코드 명령용. 3초 안에 답해야 해서 늦으면 마지막으로 받은 목록을 쓴다."""
+        """디스코드 명령용 최신 목록. 지금 받을 수 없으면 비어 있다. 3초 안에 답해야 해서 오래 기다리지 않는다."""
         if self.ready:
             try:
                 async with asyncio.timeout(2):
-                    return await self.voices()
+                    return await self.voices(PICK_SECONDS)
             except (ServerError, TimeoutError):
                 pass
-        return self._voices
+        return []
 
-    def voice_name(self, voice_id: str) -> str | None:
-        """마지막으로 받은 목록에서 찾은 이름. 고르지 않았거나 없어진 목소리면 기본 목소리."""
+    def find(self, voice_id: str) -> Voice | None:
+        """마지막으로 받은 목록에서 찾은 목소리. 고르지 않았거나 없어진 목소리면 기본 목소리."""
         match = next((v for v in self._voices if v.id == voice_id), None)
-        match = match or next((v for v in self._voices if v.default), None)
-        return match and match.name
+        return match or next((v for v in self._voices if v.default), None)
+
+    def gone(self, voice_id: str) -> bool:
+        """고른 목소리가 서버 목록에서 사라졌는지. 목록을 모르면 사라졌다고 하지 않는다."""
+        return bool(voice_id and self._voices) and all(v.id != voice_id for v in self._voices)
 
     async def pick(self, voice_id: str, refresh: bool = False) -> str:
         """실제로 쓸 id. 고르지 않았거나 목록에 없으면 기본 목소리, 목록을 모르면 받은 값 그대로."""
         try:
-            voices = await self.voices(refresh)
+            voices = await self.voices(0 if refresh else LIST_SECONDS)
         except ServerError:
             if not self.ready:
                 raise
