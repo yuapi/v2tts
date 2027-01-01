@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .sound import Sound
+
 log = logging.getLogger(__name__)
 QUEUE_LIMIT = 20
 
@@ -18,13 +20,21 @@ class Job:
     writer: Any = None
     audio: asyncio.Task | None = field(default=None, repr=False)
 
+    def drop(self) -> None:
+        """만들던 음성을 그만둔다. 다 만든 음성에는 아무 일도 하지 않는다."""
+        if self.audio is None:
+            return
+        self.audio.cancel()
+        if self.audio.done() and not self.audio.cancelled() and not self.audio.exception():
+            self.audio.result().stop()
+
 
 class Reader:
     def __init__(
         self,
-        make: Callable[[str, str, int], Awaitable[bytes]],
+        make: Callable[[str, str, int], Awaitable[Sound]],
         arrive: Callable[[Any], Awaitable[None]],
-        play: Callable[[bytes], Awaitable[None]],
+        play: Callable[[Sound], Awaitable[None]],
         limit: int = QUEUE_LIMIT,
     ) -> None:
         self._make = make
@@ -58,8 +68,7 @@ class Reader:
 
     async def close(self) -> None:
         for job in self._waiting:
-            if job.audio:
-                job.audio.cancel()
+            job.drop()
         self._waiting.clear()
         self._worker.cancel()
         tasks = [t for t in (self._current, self._worker) if t]
@@ -80,8 +89,11 @@ class Reader:
 
     async def _read(self, job: Job) -> None:
         audio = self._prepare(job)  # 음성을 만드는 동안 글쓴이의 채널로 간다.
-        await self._arrive(job.writer)
-        await self._play(await audio)
+        try:
+            await self._arrive(job.writer)
+            await self._play(await audio)
+        finally:
+            job.drop()
 
     async def _run(self) -> None:
         while True:

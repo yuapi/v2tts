@@ -5,6 +5,7 @@ import pytest
 
 from ttsbot import session as module
 from ttsbot.session import Session
+from ttsbot.sound import Sound
 
 
 class FakeLink:
@@ -109,11 +110,10 @@ async def test_does_not_return_after_removed_by_person(world):
     assert world.ended and not world.opened
 
 
-async def test_play_waits_for_encryption(world, monkeypatch):
-    monkeypatch.setattr(module, 'OpusSource', lambda ogg: NS(seconds=1))
+async def test_play_waits_for_encryption(world):
     link = world.s.link
     link.ready = False
-    task = asyncio.create_task(world.s.play(b''))
+    task = asyncio.create_task(world.s.play(Sound()))
     await asyncio.sleep(0.1)
     assert link.after is None
     link.ready = True
@@ -133,9 +133,8 @@ def test_davey_matches_discord_py():
     assert not needs_call or 'prepare_transition' in inspect.getsource(gateway)
 
 
-async def test_play_waits_for_end_and_stops_on_cancel(world, monkeypatch):
-    monkeypatch.setattr(module, 'OpusSource', lambda ogg: NS(seconds=1))
-    task = asyncio.create_task(world.s.play(b''))
+async def test_play_waits_for_end_and_stops_on_cancel(world):
+    task = asyncio.create_task(world.s.play(Sound()))
     await asyncio.sleep(0.01)
     assert not task.done()
     world.s.link.after(None)

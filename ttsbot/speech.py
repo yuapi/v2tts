@@ -8,6 +8,8 @@ import hashlib
 import logging
 import os
 import shutil
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from pathlib import Path
 from typing import Protocol
 from xml.sax.saxutils import escape, quoteattr
@@ -16,6 +18,7 @@ import aiohttp
 import edge_tts
 
 from .server import NothingToRead, ServerError, UnknownVoice, VoiceServer
+from .sound import Sound
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +26,10 @@ log = logging.getLogger(__name__)
 FALLBACK_VOICE = 'ko-KR-SunHiNeural'
 DEFAULT_RATE = 8
 ATTEMPTS = 2
+# 서버가 다른 앱의 요청을 먼저 처리하면 몇 초 더 걸릴 수 있다.
+FIRST_SOUND_TIMEOUT = 20
+TRIM_START = 'silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.08'
+OPUS_OUT = ['-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '64k', '-frame_duration', '20', '-f', 'ogg']
 
 
 class SpeechError(Exception):
@@ -89,18 +96,11 @@ def find_ffmpeg() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-async def to_opus(audio: bytes, ffmpeg: str, rate: int = 0) -> bytes:
-    """앞뒤 무음을 잘라 48kHz Ogg Opus 로 바꾼다. 재생할 때는 ffmpeg 를 띄우지 않는다.
-
-    rate 는 음높이를 그대로 두고 빠르기만 바꾸는 값(%)이다.
-    """
-    trim = 'silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.08'
-    tempo = f',atempo={1 + rate / 100:.2f}' if rate else ''
+async def to_opus(audio: bytes, ffmpeg: str) -> bytes:
+    """앞뒤 무음을 잘라 48kHz Ogg Opus 로 바꾼다. 재생할 때는 ffmpeg 를 띄우지 않는다."""
     process = await asyncio.create_subprocess_exec(
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', 'pipe:0',
-        '-af', f'{trim},areverse,{trim},areverse{tempo}',
-        '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '64k', '-frame_duration', '20',
-        '-f', 'ogg', 'pipe:1',
+        '-af', f'{TRIM_START},areverse,{TRIM_START},areverse', *OPUS_OUT, 'pipe:1',
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -112,6 +112,46 @@ async def to_opus(audio: bytes, ffmpeg: str, rate: int = 0) -> bytes:
     if process.returncode != 0 or not out:
         raise SpeechError('ffmpeg 변환 실패')
     return out
+
+
+async def stream_opus(pcm: AsyncIterator[bytes], ffmpeg: str, rate: int, sound: Sound) -> None:
+    """24kHz 16비트 모노 PCM 을 오는 대로 Ogg Opus 로 바꿔 sound 에 붙인다.
+
+    rate 는 음높이를 그대로 두고 빠르기만 바꾸는 값(%)이다. PCM 이 중간에 끊기면 받은 데까지 붙인 뒤 오류를 낸다.
+    """
+    tempo = f',atempo={1 + rate / 100:.2f}' if rate else ''
+    process = await asyncio.create_subprocess_exec(
+        ffmpeg, '-hide_banner', '-loglevel', 'error', '-threads', '1',
+        # 입력 형식을 알려 주고, 출력은 기본값인 1초씩 모으지 않고 20ms 마다 내보내게 한다.
+        '-probesize', '32', '-analyzeduration', '0', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0',
+        '-af', f'{TRIM_START}{tempo}', *OPUS_OUT, '-page_duration', '20000', '-flush_packets', '1', 'pipe:1',
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def feed() -> None:
+        try:
+            async with aclosing(pcm):
+                async for chunk in pcm:
+                    process.stdin.write(chunk)
+                    await process.stdin.drain()
+        finally:
+            process.stdin.close()
+
+    feeder = asyncio.create_task(feed())
+    try:
+        while data := await process.stdout.read(65536):
+            sound.add(data)
+        code = await process.wait()
+        if code == 0 or feeder.done():
+            await feeder  # 서버 쪽 오류가 있으면 그것이 진짜 원인이다.
+        if code != 0:
+            raise SpeechError('ffmpeg 변환 실패')
+    finally:
+        feeder.cancel()
+        await asyncio.gather(feeder, return_exceptions=True)
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
 
 
 class Cache:
@@ -160,16 +200,17 @@ class Cache:
 class Speech:
     def __init__(
         self, engine: Engine, cache: Cache, server: VoiceServer | None = None,
-        *, timeout: float = 15, ffmpeg: str | None = None,
+        *, timeout: float = 15, first_sound: float = FIRST_SOUND_TIMEOUT, ffmpeg: str | None = None,
     ) -> None:
         self._engine = engine
         self._cache = cache
         self._server = server
         self._timeout = timeout
+        self._first_sound = first_sound
         self._ffmpeg = ffmpeg or find_ffmpeg()
 
-    async def get(self, text: str, voice: str, rate: int) -> bytes:
-        """voice 는 서버의 목소리 id. 비어 있으면 서버의 기본 목소리."""
+    async def get(self, text: str, voice: str, rate: int) -> Sound:
+        """첫 소리가 나오면 돌아온다. voice 는 서버의 목소리 id 이고, 비어 있으면 기본 목소리다."""
         if self._server and self._server.ready:
             try:
                 return await self._from_server(self._server, text, voice, rate)
@@ -177,25 +218,49 @@ class Speech:
                 raise
             except Exception as error:
                 log.warning('목소리 서버 대신 %s 로 만들어요: %s', self._engine.name, reason_of(error))
-        return await self._from_engine(text, rate)
+        return Sound.from_ogg(await self._from_engine(text, rate))
 
-    async def _from_server(self, server: VoiceServer, text: str, voice: str, rate: int) -> bytes:
+    async def _from_server(self, server: VoiceServer, text: str, voice: str, rate: int) -> Sound:
         voice = await server.pick(voice)
         key = server_key(server, voice, rate, text)
         if key and (cached := self._cache.get(key)) is not None:
-            return cached
+            return Sound.from_ogg(cached)
         try:
-            wav = await server.speak(text, voice)
+            return await self._start(server, text, voice, rate, key)
         except UnknownVoice:
             default = await server.pick('', refresh=True)
             voice = '' if default == voice else default
-            key = server_key(server, voice, rate, text)
-            wav = await server.speak(text, voice)
-        async with asyncio.timeout(self._timeout):
-            audio = await to_opus(wav, self._ffmpeg, rate)
-        if key:
-            self._save(key, audio)
-        return audio
+            return await self._start(server, text, voice, rate, server_key(server, voice, rate, text))
+
+    async def _start(self, server: VoiceServer, text: str, voice: str, rate: int, key: str) -> Sound:
+        """만들기를 시작하고 첫 소리까지만 기다린다. 그 전에 실패하면 오류를 내서 폴백할 수 있게 한다."""
+        sound = Sound()
+        sound.maker = asyncio.create_task(self._make(server, text, voice, rate, key, sound))
+        try:
+            async with asyncio.timeout(self._first_sound):
+                await sound.ready.wait()
+        except TimeoutError as error:
+            sound.stop()
+            raise server.lost(error) from None
+        except BaseException:
+            sound.stop()
+            raise
+        if not sound.packets:
+            raise sound.error or SpeechError('빈 음성')
+        return sound
+
+    async def _make(self, server: VoiceServer, text: str, voice: str, rate: int, key: str, sound: Sound) -> None:
+        error = None
+        try:
+            await stream_opus(server.speak(text, voice), self._ffmpeg, rate, sound)
+        except Exception as caught:
+            error = caught
+            if sound.packets:
+                log.warning('읽는 도중에 음성이 끊겼어요: %s', reason_of(error))
+        finally:
+            sound.finish(error)
+        if key and not error and sound.packets:
+            self._save(key, bytes(sound.ogg))
 
     async def _from_engine(self, text: str, rate: int) -> bytes:
         key = cache_key(self._engine.name, FALLBACK_VOICE, rate, text)

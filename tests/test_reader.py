@@ -5,11 +5,20 @@ import pytest
 from ttsbot.reader import Reader
 
 
+class FakeSound:
+    def __init__(self, text, aborted):
+        self.text, self.aborted = text, aborted
+
+    def stop(self):
+        self.aborted.append(self.text)
+
+
 class Fake:
     """음성 만들기와 재생을 흉내 낸다. 재생은 finish() 를 부를 때까지 끝나지 않는다."""
 
     def __init__(self):
         self.made, self.played, self.stopped, self.arrived = [], [], [], []
+        self.aborted = []
         self.gate = asyncio.Semaphore(0)
 
     async def make(self, text, voice, rate):
@@ -18,7 +27,7 @@ class Fake:
             raise RuntimeError
         if text == '느림':
             await asyncio.sleep(100)
-        return text.encode()
+        return FakeSound(text, self.aborted)
 
     async def arrive(self, writer):
         self.arrived.append(writer)
@@ -26,11 +35,11 @@ class Fake:
             raise RuntimeError
 
     async def play(self, audio):
-        self.played.append(audio.decode())
+        self.played.append(audio.text)
         try:
             await self.gate.acquire()
         except asyncio.CancelledError:
-            self.stopped.append(audio.decode())
+            self.stopped.append(audio.text)
             raise
 
     def finish(self):
@@ -88,7 +97,7 @@ async def test_skip_playing(setup):
     await settle()
     assert reader.skip()
     await settle()
-    assert fake.stopped == ['가'] and fake.played == ['가', '나']
+    assert fake.stopped == ['가'] and fake.played == ['가', '나'] and fake.aborted == ['가']
 
 
 async def test_skip_while_making(setup):
@@ -128,7 +137,7 @@ async def test_close_stops_and_clears(setup):
     await reader.close()
     fake.finish()
     await settle()
-    assert fake.stopped == ['가'] and fake.played == ['가']
+    assert fake.stopped == ['가'] and fake.played == ['가'] and sorted(fake.aborted) == ['가', '나']
 
 
 async def test_readers_are_independent(setup):

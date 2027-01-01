@@ -7,14 +7,15 @@ import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import aiohttp
 
 log = logging.getLogger(__name__)
 RECHECK_SECONDS = 30
-# 서버가 다른 앱의 요청을 먼저 처리하면 몇 초 더 걸릴 수 있다.
-SPEECH_TIMEOUT = 30
+# 첫 소리가 온 뒤에는 전체 시간을 재지 않는다. 이만큼 아무것도 오지 않을 때만 끊긴 것으로 본다.
+IDLE_TIMEOUT = 30
 CONNECT_TIMEOUT = 3
 SHORT_TIMEOUT = 5
 # 목소리는 언제든 늘거나 바뀐다. 읽을 때는 1분, 고를 때는 글자를 치는 동안만 같은 목록을 쓴다.
@@ -61,12 +62,12 @@ def error_code(body: bytes) -> str:
 
 class VoiceServer:
     def __init__(
-        self, url: str, key: str, default_voice: str = '', *, timeout: float = SPEECH_TIMEOUT, recheck: float = RECHECK_SECONDS,
+        self, url: str, key: str, default_voice: str = '', *, idle: float = IDLE_TIMEOUT, recheck: float = RECHECK_SECONDS,
     ) -> None:
         self._url = url.rstrip('/')
         self._key = key
         self._default = default_voice
-        self._timeout = timeout
+        self._idle = idle
         self._recheck = recheck
         self.ready = False
         self._watch: asyncio.Task | None = None
@@ -121,11 +122,19 @@ class VoiceServer:
             status, body = await self._send(
                 method, path, timeout, headers={'Authorization': f'Bearer {self._key}'}, **kw)
         except (aiohttp.ClientError, OSError) as error:  # TimeoutError 도 OSError 다.
-            self._check_after(self._recheck)
-            raise ServerError(type(error).__name__) from None
+            raise self.lost(error) from None
+        self._check(status, body)
+        return body
+
+    def lost(self, error: Exception) -> ServerError:
+        """연결 문제. 잠시 쓰지 않고 /health 를 다시 확인한다."""
+        self._check_after(self._recheck)
+        return ServerError(type(error).__name__)
+
+    def _check(self, status: int, body: bytes) -> None:
         if status == 200:
             self._key_refused = False
-            return body
+            return
         code = error_code(body)
         if status == 401 and not self._key_refused:
             self._key_refused = True
@@ -183,9 +192,22 @@ class VoiceServer:
         voice = self.find(voice_id)
         return voice.id if voice else ''
 
-    async def speak(self, text: str, voice_id: str) -> bytes:
-        """WAV 를 돌려준다. voice_id 가 비어 있으면 서버의 기본 목소리로 만든다."""
-        body = {'input': text}
+    async def speak(self, text: str, voice_id: str) -> AsyncIterator[bytes]:
+        """만드는 대로 오는 24kHz 16비트 모노 PCM. voice_id 가 비어 있으면 서버의 기본 목소리로 만든다.
+
+        중간에 그만두면 연결이 끊겨 서버 대기열에서도 빠진다.
+        """
+        body = {'input': text, 'stream': True, 'response_format': 'pcm'}
         if voice_id:
             body['voice'] = voice_id
-        return await self._call('POST', '/v1/audio/speech', self._timeout, json=body)
+        limits = aiohttp.ClientTimeout(total=None, sock_connect=CONNECT_TIMEOUT, sock_read=self._idle)
+        try:
+            async with aiohttp.ClientSession(timeout=limits) as session, session.post(
+                self._url + '/v1/audio/speech', json=body, allow_redirects=False,
+                headers={'Authorization': f'Bearer {self._key}'},
+            ) as response:
+                self._check(response.status, b'' if response.status == 200 else await response.read())
+                async for chunk in response.content.iter_any():
+                    yield chunk
+        except (aiohttp.ClientError, OSError) as error:
+            raise self.lost(error) from None
