@@ -4,8 +4,19 @@ import os
 import pytest
 from aiohttp import web
 
-from ttsbot.session import OpusSource
+from ttsbot.sound import SILENCE, Sound, SoundSource
 from ttsbot.speech import AzureEngine, Cache, Speech, SpeechError, find_ffmpeg, make_engine, to_opus
+
+
+def fake_ogg(packet):
+    return b'OggS' + bytes(22) + bytes([1, len(packet)]) + packet
+
+
+async def heard(speech, text, voice, rate):
+    sound = await speech.get(text, voice, rate)
+    if sound.maker:
+        await sound.maker  # 끝까지 받아야 저장된다
+    return b''.join(sound.packets)
 
 
 class FakeEngine:
@@ -27,7 +38,7 @@ class FakeEngine:
 @pytest.fixture
 def plain_convert(monkeypatch):
     async def convert(audio, ffmpeg):
-        return audio
+        return fake_ogg(audio)
     monkeypatch.setattr('ttsbot.speech.to_opus', convert)
 
 
@@ -38,15 +49,15 @@ def speech(tmp_path, engine, **kw):
 async def test_cache_reuse(tmp_path, plain_convert):
     engine = FakeEngine(b'1', b'2', b'3')
     s = speech(tmp_path, engine)
-    assert await s.get('가', 'v', 0) == await s.get('가', 'v', 0) == b'1'
+    assert await heard(s, '가', 'v', 0) == await heard(s, '가', 'v', 0) == b'1'
     assert engine.calls == 1
-    assert await s.get('가', 'w', 0) == b'1'  # 무엇을 골랐든 선희 하나로 읽는다
-    assert [await s.get('나', 'v', 0), await s.get('가', 'v', 1)] == [b'2', b'3']
+    assert await heard(s, '가', 'w', 0) == b'1'  # 무엇을 골랐든 선희 하나로 읽는다
+    assert [await heard(s, '나', 'v', 0), await heard(s, '가', 'v', 1)] == [b'2', b'3']
 
 
 async def test_retries_once(tmp_path, plain_convert):
     engine = FakeEngine(OSError(), b'ok')
-    assert await speech(tmp_path, engine).get('가', 'v', 0) == b'ok'
+    assert await heard(speech(tmp_path, engine), '가', 'v', 0) == b'ok'
 
 
 async def test_gives_up_without_leaking_text(tmp_path, plain_convert):
@@ -88,8 +99,9 @@ async def test_real_conversion():
         ffmpeg, '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=440:r=24000:d=1',
         '-af', 'adelay=1000,apad=pad_dur=1', '-f', 'mp3', 'pipe:1', stdout=asyncio.subprocess.PIPE)
     mp3, _ = await process.communicate()
-    source = OpusSource(await to_opus(mp3, ffmpeg))
-    assert 1.0 <= source.seconds <= 1.4
+    sound = Sound.from_ogg(await to_opus(mp3, ffmpeg))
+    source = SoundSource(sound)
+    assert 1.0 <= sound.seconds <= 1.4
     assert source.is_opus() and not source.read().startswith(b'Opus')
 
 
@@ -127,3 +139,16 @@ def test_engine_choice():
         make_engine('azure')
     with pytest.raises(ValueError):
         make_engine('other')
+
+
+def test_sound_keeps_pace_when_audio_is_late():
+    sound = Sound()
+    source = SoundSource(sound)
+    data = fake_ogg(b'OpusHead') + fake_ogg(b'1') + fake_ogg(b'2') + fake_ogg(b'3')
+    for i in range(0, 95):  # 페이지가 어디서 잘려 와도 된다
+        sound.add(data[i:i + 1])
+    assert [source.read() for _ in range(3)] == [b'1', b'2', SILENCE]
+    sound.add(data[95:])
+    sound.finish()
+    assert [source.read(), source.read()] == [b'3', b''] and source.gaps == 1
+    assert bytes(sound.ogg) == data

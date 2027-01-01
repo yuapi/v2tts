@@ -1,14 +1,13 @@
 """서버 하나의 음성 연결: 글쓴이의 채널로 가서 재생, 끊겼을 때 다시 연결, 빈 채널에서 나가기."""
 import asyncio
-import io
 import logging
 import time
 from collections.abc import Callable
 
 import discord
-from discord.oggparse import OggStream
 
 from .reader import Reader
+from .sound import Sound, SoundSource
 from .speech import Speech
 
 log = logging.getLogger(__name__)
@@ -18,20 +17,8 @@ TICK_SECONDS = 5
 # 라이브러리가 스스로 다시 연결할 시간을 준 뒤 새로 연결한다.
 STUCK_SECONDS = 60
 ENCRYPTION_SECONDS = 5
-
-
-class OpusSource(discord.AudioSource):
-    def __init__(self, ogg: bytes) -> None:
-        packets = OggStream(io.BytesIO(ogg)).iter_packets()
-        self._packets = [p for p in packets if not p.startswith((b'OpusHead', b'OpusTags'))]
-        self.seconds = len(self._packets) * 0.02
-        self._next = iter(self._packets)
-
-    def read(self) -> bytes:
-        return next(self._next, b'')
-
-    def is_opus(self) -> bool:
-        return True
+# 연결이 끊겨 재생 스레드가 이만큼 나아가지 못하면 그 글은 포기한다.
+STALL_SECONDS = 30
 
 
 class VoiceLink(discord.VoiceClient):
@@ -138,8 +125,8 @@ class Session:
             self.channel = channel
             self._empty_since = self._down_since = None
 
-    async def play(self, ogg: bytes) -> None:
-        source = OpusSource(ogg)
+    async def play(self, sound: Sound) -> None:
+        source = SoundSource(sound)
         async with asyncio.timeout(STUCK_SECONDS):
             while not self.link.is_connected():
                 await asyncio.sleep(0.5)
@@ -155,8 +142,15 @@ class Session:
 
         link.play(source, after=after)
         try:
-            async with asyncio.timeout(source.seconds + CONNECT_TIMEOUT + 10):
-                await done.wait()
+            # 전체 길이를 미리 알 수 없어서, 재생이 나아가고 있는지만 본다.
+            while not done.is_set():
+                before = source.reads
+                try:
+                    async with asyncio.timeout(STALL_SECONDS):
+                        await done.wait()
+                except TimeoutError:
+                    if source.reads == before:
+                        raise
         finally:
             link.stop()
 

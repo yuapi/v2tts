@@ -7,8 +7,9 @@ import pytest
 from aiohttp import web
 
 from ttsbot.server import NothingToRead, VoiceServer
-from ttsbot.session import OpusSource
-from ttsbot.speech import FALLBACK_VOICE, Cache, Speech, find_ffmpeg, to_opus
+from ttsbot.speech import FALLBACK_VOICE, Cache, Speech, find_ffmpeg
+
+from test_speech import fake_ogg, heard
 
 VOICES = [{'id': 'a', 'name': '가', 'description': '', 'default': True},
           {'id': 'b', 'name': '나', 'description': '', 'default': False}]
@@ -21,6 +22,7 @@ class Fake:
         self.ready, self.voices, self.answers = True, list(VOICES), []
         self.spoken, self.keys, self.lists, self.hang = [], [], 0, False
         self.runner = None
+        self.stream = None
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             self.port = s.getsockname()[1]
@@ -57,7 +59,12 @@ class Fake:
         if self.answers:
             status, code = self.answers.pop(0)
             return web.json_response({'error': {'code': code, 'message': body['input']}}, status=status)
-        return web.Response(body=b'wav:' + body.get('voice', '').encode(), content_type='audio/wav')
+        if self.stream:
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await self.stream(request, response)
+            return response
+        return web.Response(body=b'wav:' + body.get('voice', '').encode(), content_type='audio/pcm')
 
 
 class Edge:
@@ -79,25 +86,31 @@ async def until(check):
 
 @pytest.fixture
 async def rig(tmp_path, monkeypatch):
-    async def convert(audio, ffmpeg, rate=0):
-        return audio
+    async def convert(audio, ffmpeg):
+        return fake_ogg(audio)
+
+    async def stream(pcm, ffmpeg, rate, sound):
+        async for chunk in pcm:
+            sound.add(fake_ogg(chunk))
     monkeypatch.setattr('ttsbot.speech.to_opus', convert)
+    monkeypatch.setattr('ttsbot.speech.stream_opus', stream)
     fake, edge = Fake(), Edge()
     await fake.up()
-    server = VoiceServer(fake.url, 'secret-key', recheck=0.1, timeout=0.5)
+    server = VoiceServer(fake.url, 'secret-key', recheck=0.1)
     server.start()
     await until(lambda: server.ready)
-    yield fake, edge, server, Speech(edge, Cache(tmp_path, 10000), server, ffmpeg='x')
+    yield fake, edge, server, Speech(edge, Cache(tmp_path, 10000), server, ffmpeg='x', first_sound=0.5)
     await server.close()
     await fake.down()
 
 
 async def test_request_and_cache(rig):
     fake, edge, _, speech = rig
-    assert await speech.get('글', 'b', 8) == await speech.get('글', 'b', 8) == b'wav:b'
-    assert await speech.get('글', '', 8) == b'wav:a'
-    assert await speech.get('글', '없어진 id', 8) == b'wav:a'
-    assert fake.spoken == [{'input': '글', 'voice': 'b'}, {'input': '글', 'voice': 'a'}]
+    assert await heard(speech, '글', 'b', 8) == await heard(speech, '글', 'b', 8) == b'wav:b'
+    assert await heard(speech, '글', '', 8) == b'wav:a'
+    assert await heard(speech, '글', '없어진 id', 8) == b'wav:a'
+    assert [(b['input'], b['voice']) for b in fake.spoken] == [('글', 'b'), ('글', 'a')]
+    assert all(b['stream'] is True and b['response_format'] == 'pcm' for b in fake.spoken)
     assert set(fake.keys) == {'Bearer secret-key'} and fake.lists == 1 and not edge.voices
 
 
@@ -105,11 +118,11 @@ async def test_empty_list_is_not_kept(rig):
     fake, _, server, speech = rig
     fake.voices = []
     assert await server.voices() == []
-    assert await speech.get('글', '', 8) == b'wav:'
-    assert fake.spoken == [{'input': '글'}]
+    assert await heard(speech, '글', '', 8) == b'wav:'
+    assert len(fake.spoken) == 1 and 'voice' not in fake.spoken[0]
     fake.voices = list(VOICES)
     assert [v.name for v in await server.voices()] == ['가', '나']
-    assert await speech.get('글', '', 8) == b'wav:a'
+    assert await heard(speech, '글', '', 8) == b'wav:a'
 
 
 async def test_unknown_voice_refreshes_and_uses_default_once(rig):
@@ -117,23 +130,23 @@ async def test_unknown_voice_refreshes_and_uses_default_once(rig):
     await server.voices()
     fake.voices = [VOICES[0]]
     fake.answers = [(400, 'unknown_voice')]
-    assert await speech.get('글', 'b', 8) == b'wav:a'
+    assert await heard(speech, '글', 'b', 8) == b'wav:a'
     assert fake.lists == 2 and [s['voice'] for s in fake.spoken] == ['b', 'a'] and not edge.voices
     fake.answers = [(400, 'unknown_voice')] * 5
-    assert await speech.get('둘', 'a', 8) == b'edge'
-    assert fake.spoken[2:] == [{'input': '둘', 'voice': 'a'}, {'input': '둘'}]
+    assert await heard(speech, '둘', 'a', 8) == b'edge'
+    assert [b.get('voice') for b in fake.spoken[2:]] == ['a', None]
 
 
 @pytest.mark.parametrize('status', [400, 401, 413, 429, 500, 503])
 async def test_error_falls_back_to_sunhi_without_resending(rig, caplog, status):
     fake, edge, server, speech = rig
     fake.answers = [(status, 'some_code')]
-    assert await speech.get('비밀 글', 'b', 8) == b'edge'
+    assert await heard(speech, '비밀 글', 'b', 8) == b'edge'
     assert edge.voices == [FALLBACK_VOICE] and len(fake.spoken) == 1
     assert '비밀' not in caplog.text and 'secret-key' not in caplog.text
     assert ('TTS_KEY' in caplog.text) == (status == 401)
     await until(lambda: server.ready)
-    assert await speech.get('비밀 글', 'b', 8) == b'wav:b'
+    assert await heard(speech, '비밀 글', 'b', 8) == b'wav:b'
 
 
 async def test_nothing_to_read_is_skipped(rig):
@@ -147,25 +160,25 @@ async def test_nothing_to_read_is_skipped(rig):
 async def test_connection_lost_and_back(rig, caplog):
     caplog.set_level(logging.INFO)
     fake, edge, server, speech = rig
-    assert await speech.get('하나', 'b', 8) == b'wav:b'
+    assert await heard(speech, '하나', 'b', 8) == b'wav:b'
     await fake.down()
-    assert await speech.get('둘', 'b', 8) == b'edge'
+    assert await heard(speech, '둘', 'b', 8) == b'edge'
     assert not server.ready
     fake.ready = False
     await fake.up()
     await asyncio.sleep(0.3)
     assert not server.ready  # 켜졌지만 아직 준비 전
-    assert await speech.get('셋', 'b', 8) == b'edge' and len(fake.spoken) == 1
+    assert await heard(speech, '셋', 'b', 8) == b'edge' and len(fake.spoken) == 1
     fake.ready = True
     await until(lambda: server.ready)
-    assert await speech.get('둘', 'b', 8) == b'wav:b'
+    assert await heard(speech, '둘', 'b', 8) == b'wav:b'
     assert set(edge.voices) == {FALLBACK_VOICE}
 
 
 async def test_timeout_falls_back(rig):
     fake, edge, server, speech = rig
     fake.hang = True
-    assert await speech.get('글', 'b', 8) == b'edge'
+    assert await heard(speech, '글', 'b', 8) == b'edge'
     assert not server.ready and len(fake.spoken) == 1
 
 
@@ -182,32 +195,124 @@ async def test_command_list_survives_outage(rig):
 async def test_server_changes_show_up_without_restart(rig, monkeypatch):
     fake, _, server, speech = rig
     monkeypatch.setattr('ttsbot.server.PICK_SECONDS', 0)
-    assert await speech.get('글', 'a', 8) == b'wav:a'
+    assert await heard(speech, '글', 'a', 8) == b'wav:a'
     fake.voices = [{**VOICES[0], 'name': '새 이름', 'description': '밝고  따뜻함'}, VOICES[1],
                    {'id': 'c', 'name': '다', 'description': '긴 설명 ' * 20, 'default': False}]
     labels = [v.label for v in await server.voices_soon()]
     assert labels[:2] == ['새 이름 · 밝고 따뜻함', '나'] and labels[2].endswith('…') and len(labels[2]) < 50
-    assert await speech.get('글', 'c', 8) == b'wav:c'
-    await speech.get('글', 'a', 8)
+    assert await heard(speech, '글', 'c', 8) == b'wav:c'
+    await heard(speech, '글', 'a', 8)
     assert [s['voice'] for s in fake.spoken] == ['a', 'c', 'a']  # 바뀐 목소리는 저장해 둔 음성을 쓰지 않는다
 
 
-async def test_wav_speed():
-    ffmpeg = find_ffmpeg()
-    process = await asyncio.create_subprocess_exec(
-        ffmpeg, '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=440:r=24000:d=2',
-        '-f', 'wav', '-c:a', 'pcm_s16le', 'pipe:1', stdout=asyncio.subprocess.PIPE)
-    wav, _ = await process.communicate()
-    seconds = [OpusSource(await to_opus(wav, ffmpeg, rate)).seconds for rate in (-50, 0, 100)]
+def tone(seconds):
+    """24kHz 16비트 모노 톱니파."""
+    return b''.join(((i * 400) % 16000 - 8000).to_bytes(2, 'little', signed=True) for i in range(int(24000 * seconds)))
+
+
+@pytest.fixture
+async def live(tmp_path):
+    """실제 ffmpeg 로 바꾸는 환경."""
+    fake, edge = Fake(), Edge()
+    await fake.up()
+    server = VoiceServer(fake.url, 'k', recheck=0.1)
+    server.start()
+    await until(lambda: server.ready)
+    yield fake, edge, server, Speech(edge, Cache(tmp_path, 10**7), server, first_sound=1)
+    await server.close()
+    await fake.down()
+
+
+async def test_plays_before_everything_is_made(live):
+    fake, edge, _, speech = live
+    more = asyncio.Event()
+
+    async def stream(request, response):
+        pcm = tone(2)
+        await response.write(pcm[:48001])  # 표본 중간에서 잘려 와도 된다
+        await more.wait()
+        await response.write(pcm[48001:])
+    fake.stream = stream
+    sound = await speech.get('글', 'a', 0)
+    assert sound.packets and not sound.done
+    await asyncio.sleep(1.1)  # 첫 소리 제한 시간이 지나도 끊지 않는다
+    assert not sound.done and 0.8 < sound.seconds < 1.1
+    more.set()
+    await sound.maker
+    assert sound.seconds == pytest.approx(2, abs=0.1) and not sound.error
+    again = await speech.get('글', 'a', 0)
+    assert again.packets == sound.packets and len(fake.spoken) == 1 and not edge.voices
+
+
+async def test_cut_after_start_ends_there(live):
+    fake, edge, _, speech = live
+
+    async def stream(request, response):
+        await response.write(tone(1))
+        await asyncio.sleep(0.3)
+        request.transport.abort()
+    fake.stream = stream
+    sound = await speech.get('글', 'a', 0)
+    await sound.maker
+    assert sound.done and sound.error and 0.8 < sound.seconds < 1.1
+    assert not edge.voices and len(fake.spoken) == 1
+    assert not list(speech._cache._folder.iterdir())  # 잘린 음성은 저장하지 않는다
+
+
+async def test_stop_cancels_request(live):
+    fake, edge, server, speech = live
+    gone = asyncio.Event()
+
+    async def stream(request, response):
+        await response.write(tone(1))
+        while request.transport and not request.transport.is_closing():
+            await asyncio.sleep(0.01)
+        gone.set()
+    fake.stream = stream
+    sound = await speech.get('글', 'a', 0)
+    sound.stop()
+    await asyncio.wait_for(gone.wait(), 2)
+    assert sound.done and server.ready and not edge.voices
+    assert not list(speech._cache._folder.iterdir())
+
+
+async def test_skip_before_first_sound_cancels_request(live):
+    fake, edge, server, speech = live
+    asked, gone = asyncio.Event(), asyncio.Event()
+
+    async def stream(request, response):
+        asked.set()
+        while request.transport and not request.transport.is_closing():
+            await asyncio.sleep(0.01)
+        gone.set()
+    fake.stream = stream
+    task = asyncio.create_task(speech.get('글', 'a', 0))
+    await asked.wait()
+    task.cancel()
+    await asyncio.wait_for(gone.wait(), 2)
+    assert task.cancelled() and server.ready and not edge.voices
+
+
+async def test_speed(live):
+    fake, _, _, speech = live
+
+    async def stream(request, response):
+        await response.write(tone(2))
+    fake.stream = stream
+    seconds = []
+    for rate in (-50, 0, 100):
+        sound = await speech.get('글', 'a', rate)
+        await sound.maker
+        seconds.append(sound.seconds)
     assert seconds == pytest.approx([4, 2, 1], abs=0.15)
 
 
 async def test_own_default_voice(rig):
     fake, edge, server, speech = rig
     server._default = 'b'
-    assert await speech.get('글', '', 8) == b'wav:b' and server.find('').id == 'b'
-    assert await speech.get('글', '없어진 id', 8) == b'wav:b'
-    assert await speech.get('글', 'a', 8) == b'wav:a'  # 직접 고른 사람은 그대로
+    assert await heard(speech, '글', '', 8) == b'wav:b' and server.find('').id == 'b'
+    assert await heard(speech, '글', '없어진 id', 8) == b'wav:b'
+    assert await heard(speech, '글', 'a', 8) == b'wav:a'  # 직접 고른 사람은 그대로
     fake.voices, fake.answers = [VOICES[0]], [(400, 'unknown_voice')]
-    assert await speech.get('둘', '', 8) == b'wav:a'  # 서버에서 사라지면 서버의 기본 목소리
+    assert await heard(speech, '둘', '', 8) == b'wav:a'  # 서버에서 사라지면 서버의 기본 목소리
     assert server.find('').id == 'a' and not edge.voices
