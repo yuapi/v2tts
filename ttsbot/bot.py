@@ -8,7 +8,7 @@ from discord import app_commands
 from . import __version__
 from .config import Config, load
 from .prefs import Channels, Prefs
-from .server import VoiceServer
+from .server import ServerError, VoiceServer
 from .session import Session, channel_problem
 from .speech import Cache, Speech, make_engine
 from .text import speakable
@@ -16,6 +16,8 @@ from .text import speakable
 log = logging.getLogger(__name__)
 PRIVACY = '채팅 내용은 음성으로 바꾸기 위해 Microsoft로 전송돼요.'
 PRIVACY_SERVER = '채팅 내용은 음성으로 바꾸기 위해 집 TTS 서버로 보내고, 서버가 안 되면 Microsoft로 전송돼요.'
+VOICE_GONE = '전에 고른 목소리가 없어져서 기본 목소리로 읽고 있어요. `/목소리`에서 다시 골라 주세요.'
+NO_VOICES = '지금은 목소리를 고를 수 없어요.'
 PERMISSIONS = discord.Permissions(view_channel=True, connect=True, speak=True)
 
 
@@ -99,8 +101,24 @@ class TTSBot(discord.Client):
         session = self.sessions.get(guild.id)
         if not session:
             session = self.sessions[guild.id] = Session(guild, self.speech, self._forget, self.lock(guild.id))
-        if not session.reader.submit(text, *self.prefs.get(message.author.id), message.author):
+        voice, rate = self.prefs.get(message.author.id)
+        if not session.reader.submit(text, voice, rate, message.author):
             log.info('대기열이 가득 차서 새 글을 버렸어요.')
+        await self._tell_if_gone(message.author, voice)
+
+    async def _tell_if_gone(self, user: discord.Member, voice: str) -> None:
+        """채널에 글을 쓸 권한을 받지 않으므로 개인 메시지로 알린다. 못 보내도 /상태 와 /목소리 에는 나온다."""
+        if not voice or not self.server or not self.server.ready:
+            return
+        try:
+            await self.server.voices()
+        except ServerError:
+            return
+        if self.server.gone(voice) and self.prefs.tell_gone_once(user.id):
+            try:
+                await user.send(VOICE_GONE)
+            except discord.HTTPException as error:
+                log.info('목소리가 없어졌다는 안내를 보내지 못했어요: %s', type(error).__name__)
 
     def _forget(self, session: Session) -> None:
         for guild_id, current in list(self.sessions.items()):
@@ -127,8 +145,13 @@ def voice_label(bot: TTSBot, voice_id: str) -> str:
     """지금 실제로 읽는 목소리. 서버를 못 쓰면 고른 것과 상관없이 선희다."""
     if not bot.server:
         return '선희'
-    name = bot.server.voice_name(voice_id) or ('고른 목소리' if voice_id else '기본 목소리')
+    found = bot.server.find(voice_id)
+    name = found.label if found else '고른 목소리' if voice_id else '기본 목소리'
     return name if bot.server.ready else f'{name}(지금은 목소리 서버가 안 돼서 선희로 읽어요)'
+
+
+def gone_note(bot: TTSBot, voice_id: str) -> str:
+    return f'\n{VOICE_GONE}' if bot.server and bot.server.ready and bot.server.gone(voice_id) else ''
 
 
 def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
@@ -142,7 +165,7 @@ def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
         note = channel_problem(user.voice.channel) or '지금 글을 쓰면 읽어 줄 수 있어요.'
     return '\n'.join([
         f'읽을 채널: {f"<#{channel_id}>" if channel_id else "없음"}',
-        f'내 목소리: {voice_label(bot, voice)}, 빠르기 {rate:+d}%',
+        f'내 목소리: {voice_label(bot, voice)}, 빠르기 {rate:+d}%{gone_note(bot, voice)}',
         note,
         bot.privacy,
     ])
@@ -212,7 +235,7 @@ def add_commands(bot: TTSBot) -> None:
             if not chosen:
                 await interaction.response.send_message(
                     '목록에 없는 목소리예요. 목록에서 골라 주세요.' if voices
-                    else '지금은 목소리 목록을 불러올 수 없어요. 잠시 뒤 다시 해 주세요.', ephemeral=True)
+                    else NO_VOICES, ephemeral=True)
                 return
             voice = chosen.id
         if voice is None and rate is None:
@@ -221,13 +244,15 @@ def add_commands(bot: TTSBot) -> None:
         else:
             current, speed = bot.prefs.set(interaction.user.id, voice, rate)
             text = f'앞으로 이렇게 읽을게요. 목소리: {voice_label(bot, current)}, 빠르기: {speed:+d}%'
-        await interaction.response.send_message(text, ephemeral=True)
+        await interaction.response.send_message(text + gone_note(bot, current), ephemeral=True)
 
     @voice.autocomplete('voice')
     async def voice_choices(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
         voices = await bot.server.voices_soon() if bot.server else []
-        return [app_commands.Choice(name=v.name[:100], value=v.id)
-                for v in voices if typed.casefold() in v.name.casefold()][:25]
+        if not voices:
+            return [app_commands.Choice(name=NO_VOICES, value='-')]
+        return [app_commands.Choice(name=v.label[:100], value=v.id)
+                for v in voices if typed.casefold() in v.label.casefold()][:25]
 
     @tree.error
     async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:

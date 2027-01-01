@@ -181,20 +181,19 @@ class Speech:
 
     async def _from_server(self, server: VoiceServer, text: str, voice: str, rate: int) -> bytes:
         voice = await server.pick(voice)
-        key = cache_key('server', voice, rate, text)
-        # 기본 목소리의 id 를 모르면 저장하지 않는다. 서버의 기본이 바뀌어도 옛 목소리가 나오기 때문이다.
-        if voice and (cached := self._cache.get(key)) is not None:
+        key = server_key(server, voice, rate, text)
+        if key and (cached := self._cache.get(key)) is not None:
             return cached
         try:
             wav = await server.speak(text, voice)
         except UnknownVoice:
             default = await server.pick('', refresh=True)
             voice = '' if default == voice else default
-            key = cache_key('server', voice, rate, text)
+            key = server_key(server, voice, rate, text)
             wav = await server.speak(text, voice)
         async with asyncio.timeout(self._timeout):
             audio = await to_opus(wav, self._ffmpeg, rate)
-        if voice:
+        if key:
             self._save(key, audio)
         return audio
 
@@ -225,6 +224,17 @@ class Speech:
 
 def cache_key(engine: str, voice: str, rate: int, text: str) -> str:
     return hashlib.sha256('\0'.join([engine, voice, str(rate), text]).encode()).hexdigest()
+
+
+def server_key(server: VoiceServer, voice_id: str, rate: int, text: str) -> str:
+    """같은 id 라도 이름이나 설명이 바뀌면 다른 목소리로 보고 새로 만든다.
+
+    목록에 없어서 어떤 목소리인지 모르면 빈 문자열이고, 음성을 저장하지 않는다.
+    """
+    voice = server.find(voice_id)
+    if not voice or voice.id != voice_id:
+        return ''
+    return cache_key('server', '\0'.join([voice.id, voice.name, voice.description]), rate, text)
 
 
 def reason_of(error: Exception) -> str:
