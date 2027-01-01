@@ -8,7 +8,7 @@ from discord import app_commands
 from . import __version__
 from .config import Config, load
 from .prefs import Channels, Prefs
-from .server import ServerError, VoiceServer
+from .server import ServerError, Voice, VoiceServer
 from .session import Session, channel_problem
 from .speech import Cache, Speech, make_engine
 from .text import speakable
@@ -173,6 +173,57 @@ def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
     ])
 
 
+def voice_text(bot: TTSBot, user_id: int) -> str:
+    voice, rate = bot.prefs.get(user_id)
+    return f'내 목소리: {voice_label(bot, voice)}, 빠르기 {rate:+d}%{gone_note(bot, voice)}'
+
+
+class VoiceMenu(discord.ui.View):
+    """목소리 선택 메뉴. 열 때마다 서버에서 받은 목록으로 만든다.
+
+    자동완성은 디스코드 앱이 목록을 그리지 못하고 빈칸으로 남는 일이 있어서 쓰지 않는다.
+    """
+
+    def __init__(self, bot: TTSBot, voices: list[Voice], opened: discord.Interaction) -> None:
+        super().__init__(timeout=600)
+        self._bot = bot
+        self._opened = opened
+        self._fill(voices, opened.user.id)
+
+    def _fill(self, voices: list[Voice], user_id: int) -> None:
+        self.clear_items()
+        using = self._bot.server.find(self._bot.prefs.get(user_id)[0])
+        # 메뉴 하나에 25개, 메시지 하나에 메뉴 5개까지 넣을 수 있다.
+        for start in range(0, min(len(voices), 125), 25):
+            menu = discord.ui.Select(placeholder='목소리를 골라 주세요', options=[
+                discord.SelectOption(
+                    label=v.name[:100], value=v.id, description=v.short_description or None,
+                    default=using is not None and v.id == using.id)
+                for v in voices[start:start + 25]])
+            menu.callback = self._choose
+            self.add_item(menu)
+
+    async def _choose(self, interaction: discord.Interaction) -> None:
+        chosen = interaction.data['values'][0]
+        voices = await self._bot.server.voices_soon()
+        if not voices:
+            await interaction.response.edit_message(content=NO_VOICES)
+            return
+        if any(v.id == chosen for v in voices):
+            self._bot.prefs.set(interaction.user.id, chosen)
+            text = f'바꿨어요. {voice_text(self._bot, interaction.user.id)}'
+        else:
+            text = '그 목소리는 방금 없어졌어요. 다시 골라 주세요.'
+        self._fill(voices, interaction.user.id)
+        await interaction.response.edit_message(content=text, view=self)
+
+    async def on_timeout(self) -> None:
+        try:
+            await self._opened.edit_original_response(view=None)
+        except discord.HTTPException:
+            pass
+
+
 def add_commands(bot: TTSBot) -> None:
     tree = bot.tree
 
@@ -225,36 +276,19 @@ def add_commands(bot: TTSBot) -> None:
 
     @tree.command(name='목소리', description='내 글을 읽을 목소리와 빠르기를 골라요.')
     @app_commands.guild_only()
-    @app_commands.rename(voice='목소리', rate='빠르기')
-    @app_commands.describe(voice='읽을 목소리', rate='빠르기(%). 0이 보통, 기본은 8이에요.')
-    async def voice(
-        interaction: discord.Interaction, voice: str | None = None, rate: app_commands.Range[int, -50, 100] | None = None,
-    ) -> None:
+    @app_commands.rename(rate='빠르기')
+    @app_commands.describe(rate='빠르기(%). 0이 보통, 기본은 8이에요. 목소리는 명령을 보내면 고를 수 있어요.')
+    async def voice(interaction: discord.Interaction, rate: app_commands.Range[int, -50, 100] | None = None) -> None:
         voices = await bot.server.voices_soon() if bot.server else []
-        if voice is not None:
-            # 목록에서 고르지 않고 이름을 직접 쳐도 받는다.
-            chosen = next((v for v in voices if voice == v.id), None) or next((v for v in voices if voice == v.name), None)
-            if not chosen:
-                await interaction.response.send_message(
-                    '목록에 없는 목소리예요. 목록에서 골라 주세요.' if voices
-                    else NO_VOICES, ephemeral=True)
-                return
-            voice = chosen.id
-        if voice is None and rate is None:
-            current, speed = bot.prefs.get(interaction.user.id)
-            text = f'지금 목소리는 {voice_label(bot, current)}, 빠르기는 {speed:+d}%예요.'
-        else:
-            current, speed = bot.prefs.set(interaction.user.id, voice, rate)
-            text = f'앞으로 이렇게 읽을게요. 목소리: {voice_label(bot, current)}, 빠르기: {speed:+d}%'
-        await interaction.response.send_message(text + gone_note(bot, current), ephemeral=True)
-
-    @voice.autocomplete('voice')
-    async def voice_choices(interaction: discord.Interaction, typed: str) -> list[app_commands.Choice[str]]:
-        voices = await bot.server.voices_soon() if bot.server else []
+        if rate is not None:
+            bot.prefs.set(interaction.user.id, rate=rate)
+        text = voice_text(bot, interaction.user.id)
         if not voices:
-            return [app_commands.Choice(name=NO_VOICES, value='-')]
-        return [app_commands.Choice(name=v.label[:100], value=v.id)
-                for v in voices if typed.casefold() in v.label.casefold()][:25]
+            await interaction.response.send_message(f'{text}\n{NO_VOICES}', ephemeral=True)
+            return
+        menu = VoiceMenu(bot, voices, interaction)
+        await interaction.response.send_message(text, view=menu, ephemeral=True)
+        log.info('목소리 메뉴를 보냈어요. 목소리 %d개', len(voices))
 
     @tree.error
     async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
