@@ -72,11 +72,11 @@ def test_prefs_survive_restart(tmp_path):
 def test_secrets_not_shown(tmp_path, monkeypatch):
     monkeypatch.delenv('DISCORD_TOKEN', raising=False)
     path = tmp_path / 'env'
-    path.write_text('DISCORD_TOKEN="abc"\nAZURE_SPEECH_KEY=def\nTTS_KEY=ghi\n')
+    path.write_text('DISCORD_TOKEN="token-secret"\nAZURE_SPEECH_KEY=azure-secret\nTTS_KEY=server-secret\n')
     config = load(path)
-    assert config.token == 'abc'
-    assert 'abc' not in repr(config) and 'def' not in repr(config)
-    assert config.tts_key == 'ghi' and 'ghi' not in repr(config)
+    assert config.token == 'token-secret'
+    assert 'token-secret' not in repr(config) and 'azure-secret' not in repr(config)
+    assert config.tts_key == 'server-secret' and 'server-secret' not in repr(config)
 
 
 def test_channel_survives_restart(tmp_path):
