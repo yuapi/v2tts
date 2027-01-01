@@ -114,15 +114,19 @@ def test_old_edge_voice_becomes_server_default(tmp_path):
     assert Prefs(path).get(1) == ('', 20)
 
 
-def reply():
+def reply(**kw):
     sent = []
 
-    async def send(text, **kw):
-        sent.append(text)
-    return NS(guild_id=1, user=NS(id=7), response=NS(send_message=send)), sent
+    async def send(content=None, view=None, **_):
+        sent.append((content, view))
+    return NS(guild_id=1, user=NS(id=7), response=NS(send_message=send, edit_message=send), **kw), sent
 
 
-async def test_voice_command_shows_name_and_saves_id(config):
+def options(view):
+    return [(o.label, o.description, o.value, o.default) for menu in view.children for o in menu.options]
+
+
+async def test_voice_menu_shows_name_and_saves_id(config):
     config.tts_url, config.tts_key = 'http://127.0.0.1:9', 'k'
     bot = TTSBot(config)
     voices = [Voice('id1', '하나', True, '밝음'), Voice('id2', '두리')]
@@ -131,22 +135,31 @@ async def test_voice_command_shows_name_and_saves_id(config):
         return voices if bot.server.ready else []
     bot.server.voices_soon, bot.server._voices, bot.server.ready = soon, voices, True
     command = bot.tree.get_command('목소리')
-    choices = await command._params['voice'].autocomplete(NS(), '')
-    assert [(c.name, c.value) for c in choices] == [('하나 · 밝음', 'id1'), ('두리', 'id2')]
-
     interaction, sent = reply()
-    await command.callback(interaction, 'id2', None)
-    assert bot.prefs.get(7)[0] == 'id2' and '두리' in sent[-1] and 'id2' not in sent[-1]
-    await command.callback(interaction, '없는 것', None)
-    assert bot.prefs.get(7)[0] == 'id2' and '목록에 없는' in sent[-1]
-    await command.callback(interaction, '하나', None)
-    assert bot.prefs.get(7)[0] == 'id1'
+    await command.callback(interaction, 20)
+    text, view = sent[-1]
+    assert '하나 · 밝음, 빠르기 +20%' in text
+    assert options(view) == [('하나', '밝음', 'id1', True), ('두리', None, 'id2', False)]
+
+    async def choose(voice_id):
+        pick, got = reply(data={'values': [voice_id]})
+        await view.children[0].callback(pick)
+        return got[-1]
+    text, _ = await choose('id2')
+    assert bot.prefs.get(7) == ('id2', 20) and '두리' in text and 'id2' not in text
+    assert [o[3] for o in options(view)] == [False, True]
+    voices.append(Voice('id3', '새로'))
+    text, _ = await choose('사라진 id')
+    assert bot.prefs.get(7)[0] == 'id2' and '없어졌어요' in text and len(options(view)) == 3
+    voices += [Voice(f'x{i}', f'x{i}') for i in range(30)]
+    await choose('id1')
+    assert [len(menu.options) for menu in view.children] == [25, 8]
+
     bot.server.ready = False
-    await command.callback(interaction, None, None)
-    assert '하나' in sent[-1] and '선희로 읽어요' in sent[-1]
-    await command.callback(interaction, 'id2', None)
-    assert sent[-1] == '지금은 목소리를 고를 수 없어요.' and bot.prefs.get(7)[0] == 'id1'
-    assert [c.name for c in await command._params['voice'].autocomplete(NS(), '')] == [sent[-1]]
+    assert (await choose('id2'))[0] == '지금은 목소리를 고를 수 없어요.' and bot.prefs.get(7)[0] == 'id1'
+    await command.callback(interaction, None)
+    text, view = sent[-1]
+    assert '선희로 읽어요' in text and '고를 수 없어요' in text and view is None
 
 
 def test_server_needs_both_url_and_key(config):

@@ -18,7 +18,7 @@ RECHECK_SECONDS = 30
 IDLE_TIMEOUT = 30
 CONNECT_TIMEOUT = 3
 SHORT_TIMEOUT = 5
-# 목소리는 언제든 늘거나 바뀐다. 읽을 때는 1분, 고를 때는 글자를 치는 동안만 같은 목록을 쓴다.
+# 목소리는 언제든 늘거나 바뀐다. 읽을 때는 1분, 고를 때는 몇 초만 같은 목록을 쓴다.
 LIST_SECONDS = 60
 PICK_SECONDS = 5
 DESCRIPTION_LIMIT = 40
@@ -44,12 +44,14 @@ class Voice:
     description: str = ''
 
     @property
+    def short_description(self) -> str:
+        text = ' '.join(self.description.split())
+        return text if len(text) <= DESCRIPTION_LIMIT else text[:DESCRIPTION_LIMIT - 1].rstrip() + '…'
+
+    @property
     def label(self) -> str:
         """사용자에게 보여 줄 말. id 는 넣지 않는다."""
-        text = ' '.join(self.description.split())
-        if len(text) > DESCRIPTION_LIMIT:
-            text = text[:DESCRIPTION_LIMIT - 1].rstrip() + '…'
-        return f'{self.name} · {text}' if text else self.name
+        return f'{self.name} · {self.short_description}' if self.description.strip() else self.name
 
 
 def error_code(body: bytes) -> str:
