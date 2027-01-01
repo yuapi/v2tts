@@ -125,14 +125,14 @@ def reply():
 async def test_voice_command_shows_name_and_saves_id(config):
     config.tts_url, config.tts_key = 'http://127.0.0.1:9', 'k'
     bot = TTSBot(config)
-    voices = [Voice('id1', '하나', True), Voice('id2', '두리')]
+    voices = [Voice('id1', '하나', True, '밝음'), Voice('id2', '두리')]
 
     async def soon():
-        return voices
+        return voices if bot.server.ready else []
     bot.server.voices_soon, bot.server._voices, bot.server.ready = soon, voices, True
     command = bot.tree.get_command('목소리')
     choices = await command._params['voice'].autocomplete(NS(), '')
-    assert [(c.name, c.value) for c in choices] == [('하나', 'id1'), ('두리', 'id2')]
+    assert [(c.name, c.value) for c in choices] == [('하나 · 밝음', 'id1'), ('두리', 'id2')]
 
     interaction, sent = reply()
     await command.callback(interaction, 'id2', None)
@@ -144,11 +144,42 @@ async def test_voice_command_shows_name_and_saves_id(config):
     bot.server.ready = False
     await command.callback(interaction, None, None)
     assert '하나' in sent[-1] and '선희로 읽어요' in sent[-1]
-    voices.clear()
     await command.callback(interaction, 'id2', None)
-    assert '불러올 수 없어요' in sent[-1] and bot.prefs.get(7)[0] == 'id1'
+    assert sent[-1] == '지금은 목소리를 고를 수 없어요.' and bot.prefs.get(7)[0] == 'id1'
+    assert [c.name for c in await command._params['voice'].autocomplete(NS(), '')] == [sent[-1]]
 
 
 def test_server_needs_both_url_and_key(config):
     config.tts_url = 'http://127.0.0.1:9'
     assert TTSBot(config).server is None
+
+
+async def test_gone_voice_is_told_once(config):
+    config.tts_url, config.tts_key = 'http://127.0.0.1:9', 'k'
+    bot = TTSBot(config)
+    bot.sessions[1] = NS(reader=NS(submit=lambda *a: True))
+    bot.channels.set(1, 5)
+    bot.prefs.set(7, 'old', 0)
+    told = []
+
+    async def send(text):
+        told.append(text)
+
+    async def voices():
+        return bot.server._voices
+    author = NS(id=7, bot=False, voice=NS(channel=NS(id=50)), send=send)
+    bot.server.voices = voices
+    bot.server._voices = [Voice('id1', '하나', True)]
+    await bot.on_message(message(author=author))
+    assert not told  # 서버를 못 쓰는 동안에는 사라졌다고 하지 않는다
+    bot.server.ready = True
+    await bot.on_message(message(author=author))
+    await bot.on_message(message(author=author))
+    assert len(told) == 1 and '다시 골라' in told[0]
+    assert bot.prefs.get(7) == ('old', 0) and not Prefs(config.data_dir / 'voices.json').tell_gone_once(7)
+    assert '다시 골라' in status_text(bot, NS(id=1), NS(id=7, voice=None))
+    bot.prefs.set(7, rate=5)
+    assert not bot.prefs.tell_gone_once(7)
+    bot.prefs.set(7, 'id1')
+    assert '다시 골라' not in status_text(bot, NS(id=1), NS(id=7, voice=None))
+    assert bot.prefs.tell_gone_once(7)  # 새로 고른 것이 또 사라지면 다시 알린다
