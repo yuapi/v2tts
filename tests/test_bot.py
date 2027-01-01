@@ -7,7 +7,7 @@ import pytest
 from ttsbot.bot import PERMISSIONS, TTSBot, make_intents, message_text, status_text
 from ttsbot.config import Config, load
 from ttsbot.prefs import Channels, Prefs
-from ttsbot.speech import DEFAULT_VOICE, VOICES
+from ttsbot.server import Voice
 
 
 def message(content='안녕', **kw):
@@ -42,12 +42,12 @@ async def test_only_chosen_channel_with_own_voice(config):
     got = []
     bot.sessions[1] = NS(reader=NS(submit=lambda *a: got.append(a) or True))
     bot.channels.set(1, 5)
-    bot.prefs.set(7, VOICES['인준'], 20)
+    bot.prefs.set(7, 'id1', 20)
     await bot.on_message(message('하나'))
     await bot.on_message(message('둘', channel=NS(id=6)))
     await bot.on_message(message('셋', guild=None))
     await bot.on_message(message('넷', author=NS(id=8, bot=False, voice=None)))
-    assert [g[:3] for g in got] == [('하나', VOICES['인준'], 20)]
+    assert [g[:3] for g in got] == [('하나', 'id1', 20)]
     assert got[0][3].id == 7
 
 
@@ -63,19 +63,20 @@ async def test_commands_and_least_privilege(config):
 
 def test_prefs_survive_restart(tmp_path):
     path = tmp_path / 'voices.json'
-    assert Prefs(path).get(1) == (DEFAULT_VOICE, 8)
-    Prefs(path).set(1, voice=VOICES['인준'])
+    assert Prefs(path).get(1) == ('', 8)
+    Prefs(path).set(1, voice='id1')
     Prefs(path).set(1, rate=0)
-    assert Prefs(path).get(1) == (VOICES['인준'], 0)
+    assert Prefs(path).get(1) == ('id1', 0)
 
 
 def test_secrets_not_shown(tmp_path, monkeypatch):
     monkeypatch.delenv('DISCORD_TOKEN', raising=False)
     path = tmp_path / 'env'
-    path.write_text('DISCORD_TOKEN="abc"\nAZURE_SPEECH_KEY=def\n')
+    path.write_text('DISCORD_TOKEN="abc"\nAZURE_SPEECH_KEY=def\nTTS_KEY=ghi\n')
     config = load(path)
     assert config.token == 'abc'
     assert 'abc' not in repr(config) and 'def' not in repr(config)
+    assert config.tts_key == 'ghi' and 'ghi' not in repr(config)
 
 
 def test_channel_survives_restart(tmp_path):
@@ -105,3 +106,49 @@ async def test_status_explains(config):
     bot.channels.set(1, 5)
     text = status_text(bot, NS(id=1), user)
     assert '<#5>' in text and '음성 채널에 들어가' in text and 'Microsoft' in text
+
+
+def test_old_edge_voice_becomes_server_default(tmp_path):
+    path = tmp_path / 'voices.json'
+    path.write_text('{"1": {"voice": "ko-KR-InJoonNeural", "rate": 20}}')
+    assert Prefs(path).get(1) == ('', 20)
+
+
+def reply():
+    sent = []
+
+    async def send(text, **kw):
+        sent.append(text)
+    return NS(guild_id=1, user=NS(id=7), response=NS(send_message=send)), sent
+
+
+async def test_voice_command_shows_name_and_saves_id(config):
+    config.tts_url, config.tts_key = 'http://127.0.0.1:9', 'k'
+    bot = TTSBot(config)
+    voices = [Voice('id1', '하나', True), Voice('id2', '두리')]
+
+    async def soon():
+        return voices
+    bot.server.voices_soon, bot.server._voices, bot.server.ready = soon, voices, True
+    command = bot.tree.get_command('목소리')
+    choices = await command._params['voice'].autocomplete(NS(), '')
+    assert [(c.name, c.value) for c in choices] == [('하나', 'id1'), ('두리', 'id2')]
+
+    interaction, sent = reply()
+    await command.callback(interaction, 'id2', None)
+    assert bot.prefs.get(7)[0] == 'id2' and '두리' in sent[-1] and 'id2' not in sent[-1]
+    await command.callback(interaction, '없는 것', None)
+    assert bot.prefs.get(7)[0] == 'id2' and '목록에 없는' in sent[-1]
+    await command.callback(interaction, '하나', None)
+    assert bot.prefs.get(7)[0] == 'id1'
+    bot.server.ready = False
+    await command.callback(interaction, None, None)
+    assert '하나' in sent[-1] and '선희로 읽어요' in sent[-1]
+    voices.clear()
+    await command.callback(interaction, 'id2', None)
+    assert '불러올 수 없어요' in sent[-1] and bot.prefs.get(7)[0] == 'id1'
+
+
+def test_server_needs_both_url_and_key(config):
+    config.tts_url = 'http://127.0.0.1:9'
+    assert TTSBot(config).server is None

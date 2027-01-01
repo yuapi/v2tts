@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from .speech import DEFAULT_RATE, DEFAULT_VOICE, VOICES
+from .speech import DEFAULT_RATE
 
 
 class Store:
@@ -18,15 +18,16 @@ class Store:
 
 
 class Prefs(Store):
+    """목소리는 TTS 서버의 id. 비어 있으면 서버의 기본 목소리. 1.1 까지 쓰던 Edge 목소리('voice')는 쓰지 않는다."""
+
     def get(self, user_id: int) -> tuple[str, int]:
         saved = self._data.get(str(user_id), {})
-        voice = saved.get('voice')
-        return (voice if voice in VOICES.values() else DEFAULT_VOICE), saved.get('rate', DEFAULT_RATE)
+        return saved.get('voice_id', ''), saved.get('rate', DEFAULT_RATE)
 
     def set(self, user_id: int, voice: str | None = None, rate: int | None = None) -> tuple[str, int]:
         old_voice, old_rate = self.get(user_id)
         new = (voice or old_voice, old_rate if rate is None else rate)
-        self._data[str(user_id)] = {'voice': new[0], 'rate': new[1]}
+        self._data[str(user_id)] = {'voice_id': new[0], 'rate': new[1]}
         self._save()
         return new
 

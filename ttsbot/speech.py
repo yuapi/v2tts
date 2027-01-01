@@ -1,6 +1,6 @@
 """글을 디스코드에서 바로 틀 수 있는 Ogg Opus 음성으로 만든다.
 
-Engine 은 글을 압축 음성(mp3)으로 바꾸는 일만 한다. 엔진을 바꿔도 나머지 코드는 그대로다.
+집 TTS 서버(server.py)를 먼저 쓰고, 안 되면 Engine 으로 넘어간다. Engine 은 글을 압축 음성(mp3)으로 바꾸는 일만 한다.
 오류와 로그에는 글 내용을 넣지 않는다.
 """
 import asyncio
@@ -15,15 +15,12 @@ from xml.sax.saxutils import escape, quoteattr
 import aiohttp
 import edge_tts
 
+from .server import NothingToRead, ServerError, UnknownVoice, VoiceServer
+
 log = logging.getLogger(__name__)
 
-# 이름은 edge-tts 와 Azure 가 같다.
-# 현수(ko-KR-HyunsuMultilingualNeural)는 짧은 글에도 6~18초가 걸릴 때가 많아 뺐다(2026-12-31 측정).
-VOICES = {
-    '선희': 'ko-KR-SunHiNeural',
-    '인준': 'ko-KR-InJoonNeural',
-}
-DEFAULT_VOICE = VOICES['선희']
+# 서버를 못 쓸 때의 목소리. 사용자가 무엇을 골랐든 이것으로 읽는다. 이름은 edge-tts 와 Azure 가 같다.
+FALLBACK_VOICE = 'ko-KR-SunHiNeural'
 DEFAULT_RATE = 8
 ATTEMPTS = 2
 
@@ -92,12 +89,16 @@ def find_ffmpeg() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-async def to_opus(audio: bytes, ffmpeg: str) -> bytes:
-    """앞뒤 무음을 잘라 48kHz Ogg Opus 로 바꾼다. 재생할 때는 ffmpeg 를 띄우지 않는다."""
+async def to_opus(audio: bytes, ffmpeg: str, rate: int = 0) -> bytes:
+    """앞뒤 무음을 잘라 48kHz Ogg Opus 로 바꾼다. 재생할 때는 ffmpeg 를 띄우지 않는다.
+
+    rate 는 음높이를 그대로 두고 빠르기만 바꾸는 값(%)이다.
+    """
     trim = 'silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.08'
+    tempo = f',atempo={1 + rate / 100:.2f}' if rate else ''
     process = await asyncio.create_subprocess_exec(
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', 'pipe:0',
-        '-af', f'{trim},areverse,{trim},areverse',
+        '-af', f'{trim},areverse,{trim},areverse{tempo}',
         '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '64k', '-frame_duration', '20',
         '-f', 'ogg', 'pipe:1',
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -157,14 +158,48 @@ class Cache:
 
 
 class Speech:
-    def __init__(self, engine: Engine, cache: Cache, *, timeout: float = 15, ffmpeg: str | None = None) -> None:
+    def __init__(
+        self, engine: Engine, cache: Cache, server: VoiceServer | None = None,
+        *, timeout: float = 15, ffmpeg: str | None = None,
+    ) -> None:
         self._engine = engine
         self._cache = cache
+        self._server = server
         self._timeout = timeout
         self._ffmpeg = ffmpeg or find_ffmpeg()
 
     async def get(self, text: str, voice: str, rate: int) -> bytes:
-        key = hashlib.sha256('\0'.join([self._engine.name, voice, str(rate), text]).encode()).hexdigest()
+        """voice 는 서버의 목소리 id. 비어 있으면 서버의 기본 목소리."""
+        if self._server and self._server.ready:
+            try:
+                return await self._from_server(self._server, text, voice, rate)
+            except NothingToRead:
+                raise
+            except Exception as error:
+                log.warning('목소리 서버 대신 %s 로 만들어요: %s', self._engine.name, reason_of(error))
+        return await self._from_engine(text, rate)
+
+    async def _from_server(self, server: VoiceServer, text: str, voice: str, rate: int) -> bytes:
+        voice = await server.pick(voice)
+        key = cache_key('server', voice, rate, text)
+        # 기본 목소리의 id 를 모르면 저장하지 않는다. 서버의 기본이 바뀌어도 옛 목소리가 나오기 때문이다.
+        if voice and (cached := self._cache.get(key)) is not None:
+            return cached
+        try:
+            wav = await server.speak(text, voice)
+        except UnknownVoice:
+            default = await server.pick('', refresh=True)
+            voice = '' if default == voice else default
+            key = cache_key('server', voice, rate, text)
+            wav = await server.speak(text, voice)
+        async with asyncio.timeout(self._timeout):
+            audio = await to_opus(wav, self._ffmpeg, rate)
+        if voice:
+            self._save(key, audio)
+        return audio
+
+    async def _from_engine(self, text: str, rate: int) -> bytes:
+        key = cache_key(self._engine.name, FALLBACK_VOICE, rate, text)
         cached = self._cache.get(key)
         if cached is not None:
             return cached
@@ -172,14 +207,26 @@ class Speech:
         for _ in range(ATTEMPTS):
             try:
                 async with asyncio.timeout(self._timeout):
-                    audio = await to_opus(await self._engine.fetch(text, voice, rate), self._ffmpeg)
+                    audio = await to_opus(await self._engine.fetch(text, FALLBACK_VOICE, rate), self._ffmpeg)
                 break
             except Exception as error:
-                reason = str(error) if isinstance(error, SpeechError) else type(error).__name__
+                reason = reason_of(error)
         else:
             raise SpeechError(reason)
+        self._save(key, audio)
+        return audio
+
+    def _save(self, key: str, audio: bytes) -> None:
         try:
             self._cache.put(key, audio)
         except OSError as error:
             log.warning('음성을 저장하지 못했어요: %s', type(error).__name__)
-        return audio
+
+
+def cache_key(engine: str, voice: str, rate: int, text: str) -> str:
+    return hashlib.sha256('\0'.join([engine, voice, str(rate), text]).encode()).hexdigest()
+
+
+def reason_of(error: Exception) -> str:
+    """직접 만든 오류만 내용을 쓴다. 다른 오류의 문장에는 글이 섞일 수 있다."""
+    return str(error) if isinstance(error, (SpeechError, ServerError)) else type(error).__name__

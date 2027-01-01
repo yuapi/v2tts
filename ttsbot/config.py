@@ -21,6 +21,8 @@ def read_env(path: Path) -> dict[str, str]:
 class Config:
     token: str = field(repr=False)
     engine: str = 'edge'
+    tts_url: str = ''
+    tts_key: str = field(default='', repr=False)
     azure_key: str = field(default='', repr=False)
     azure_region: str = ''
     cache_bytes: int = 100 * 1024 * 1024
@@ -33,6 +35,8 @@ def load(path: Path = ROOT / '.env') -> Config:
     return Config(
         token=env.get('DISCORD_TOKEN', ''),
         engine=env.get('TTS_ENGINE') or 'edge',
+        tts_url=env.get('TTS_URL', ''),
+        tts_key=env.get('TTS_KEY', ''),
         azure_key=env.get('AZURE_SPEECH_KEY', ''),
         azure_region=env.get('AZURE_SPEECH_REGION', ''),
         cache_bytes=int(env.get('CACHE_MB') or 100) * 1024 * 1024,

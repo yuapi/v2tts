@@ -1,0 +1,173 @@
+"""집 네트워크의 TTS 서버. 쓸 수 있는지 살피고, 목소리 목록과 음성을 받아 온다.
+
+키와 글 내용, 서버가 보낸 오류 문장은 로그와 예외에 넣지 않는다.
+"""
+import asyncio
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass
+
+import aiohttp
+
+log = logging.getLogger(__name__)
+RECHECK_SECONDS = 30
+# 서버가 다른 앱의 요청을 먼저 처리하면 몇 초 더 걸릴 수 있다.
+SPEECH_TIMEOUT = 30
+CONNECT_TIMEOUT = 3
+SHORT_TIMEOUT = 5
+LIST_SECONDS = 60
+
+
+class ServerError(Exception):
+    """메시지에는 상태 번호와 오류 코드만 담는다."""
+
+
+class UnknownVoice(ServerError):
+    pass
+
+
+class NothingToRead(ServerError):
+    """읽을 내용이 없는 글. 다른 엔진으로도 읽지 않는다."""
+
+
+@dataclass(frozen=True)
+class Voice:
+    id: str
+    name: str
+    default: bool = False
+
+
+def error_code(body: bytes) -> str:
+    try:
+        code = json.loads(body)['error']['code']
+        return code if re.fullmatch(r'[a-z0-9_]{1,40}', code) else ''
+    except (ValueError, KeyError, TypeError):
+        return ''
+
+
+class VoiceServer:
+    def __init__(
+        self, url: str, key: str, *, timeout: float = SPEECH_TIMEOUT, recheck: float = RECHECK_SECONDS,
+    ) -> None:
+        self._url = url.rstrip('/')
+        self._key = key
+        self._timeout = timeout
+        self._recheck = recheck
+        self.ready = False
+        self._watch: asyncio.Task | None = None
+        self._key_refused = False
+        self._voices: list[Voice] = []
+        self._voices_at = float('-inf')
+
+    def start(self) -> None:
+        self._check_after(0)
+
+    async def close(self) -> None:
+        self.ready = False
+        if self._watch:
+            self._watch.cancel()
+            await asyncio.gather(self._watch, return_exceptions=True)
+
+    def _check_after(self, delay: float) -> None:
+        """/health 가 준비됐다고 할 때까지 서버를 쓰지 않는다."""
+        self.ready = False
+        if self._watch is None or self._watch.done():
+            self._watch = asyncio.create_task(self._wait_ready(delay))
+
+    async def _wait_ready(self, delay: float) -> None:
+        told = False
+        while True:
+            await asyncio.sleep(delay)
+            if await self._healthy():
+                self.ready = True
+                log.info('목소리 서버를 쓸 수 있어요.')
+                return
+            if not told:
+                log.warning('목소리 서버가 아직 준비되지 않았어요. %g초마다 다시 확인할게요.', self._recheck)
+                told = True
+            delay = self._recheck
+
+    async def _healthy(self) -> bool:
+        try:
+            status, body = await self._send('GET', '/health', SHORT_TIMEOUT)
+            return status == 200 and json.loads(body).get('ready') is True
+        except (aiohttp.ClientError, OSError, ValueError, AttributeError):
+            return False
+
+    async def _send(self, method: str, path: str, timeout: float, **kw) -> tuple[int, bytes]:
+        limits = aiohttp.ClientTimeout(total=timeout, sock_connect=CONNECT_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=limits) as session:
+            # 다른 주소로 넘기는 응답을 따라가면 키와 글이 밖으로 나갈 수 있다.
+            async with session.request(method, self._url + path, allow_redirects=False, **kw) as response:
+                return response.status, await response.read()
+
+    async def _call(self, method: str, path: str, timeout: float, **kw) -> bytes:
+        try:
+            status, body = await self._send(
+                method, path, timeout, headers={'Authorization': f'Bearer {self._key}'}, **kw)
+        except (aiohttp.ClientError, OSError) as error:  # TimeoutError 도 OSError 다.
+            self._check_after(self._recheck)
+            raise ServerError(type(error).__name__) from None
+        if status == 200:
+            self._key_refused = False
+            return body
+        code = error_code(body)
+        if status == 401 and not self._key_refused:
+            self._key_refused = True
+            log.error('목소리 서버가 키를 받아 주지 않아요. .env 의 TTS_KEY 를 확인해 주세요.')
+        if status == 503:
+            self._check_after(0)
+        if status == 422:
+            raise NothingToRead('http 422')
+        if status == 400 and code == 'unknown_voice':
+            raise UnknownVoice('http 400 unknown_voice')
+        raise ServerError(f'http {status} {code}'.strip())
+
+    async def voices(self, refresh: bool = False) -> list[Voice]:
+        if not refresh and time.monotonic() - self._voices_at < LIST_SECONDS:
+            return self._voices
+        body = await self._call('GET', '/v1/audio/voices', SHORT_TIMEOUT)
+        try:
+            found = [Voice(v['id'], v['name'], v.get('default') is True) for v in json.loads(body)['voices']]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ServerError('목소리 목록 형식이 달라요') from None
+        if found:  # 켜지는 중의 빈 목록은 저장하지 않는다.
+            self._voices, self._voices_at = found, time.monotonic()
+        return found
+
+    async def voices_soon(self) -> list[Voice]:
+        """디스코드 명령용. 3초 안에 답해야 해서 늦으면 마지막으로 받은 목록을 쓴다."""
+        if self.ready:
+            try:
+                async with asyncio.timeout(2):
+                    return await self.voices()
+            except (ServerError, TimeoutError):
+                pass
+        return self._voices
+
+    def voice_name(self, voice_id: str) -> str | None:
+        """마지막으로 받은 목록에서 찾은 이름. 고르지 않았거나 없어진 목소리면 기본 목소리."""
+        match = next((v for v in self._voices if v.id == voice_id), None)
+        match = match or next((v for v in self._voices if v.default), None)
+        return match and match.name
+
+    async def pick(self, voice_id: str, refresh: bool = False) -> str:
+        """실제로 쓸 id. 고르지 않았거나 목록에 없으면 기본 목소리, 목록을 모르면 받은 값 그대로."""
+        try:
+            voices = await self.voices(refresh)
+        except ServerError:
+            if not self.ready:
+                raise
+            return voice_id
+        if not voices or any(v.id == voice_id for v in voices):
+            return voice_id
+        return next((v.id for v in voices if v.default), '')
+
+    async def speak(self, text: str, voice_id: str) -> bytes:
+        """WAV 를 돌려준다. voice_id 가 비어 있으면 서버의 기본 목소리로 만든다."""
+        body = {'input': text}
+        if voice_id:
+            body['voice'] = voice_id
+        return await self._call('POST', '/v1/audio/speech', self._timeout, json=body)
