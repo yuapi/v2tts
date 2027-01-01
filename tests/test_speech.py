@@ -36,11 +36,12 @@ def speech(tmp_path, engine, **kw):
 
 
 async def test_cache_reuse(tmp_path, plain_convert):
-    engine = FakeEngine(b'1', b'2', b'3', b'4')
+    engine = FakeEngine(b'1', b'2', b'3')
     s = speech(tmp_path, engine)
     assert await s.get('가', 'v', 0) == await s.get('가', 'v', 0) == b'1'
     assert engine.calls == 1
-    assert [await s.get('나', 'v', 0), await s.get('가', 'w', 0), await s.get('가', 'v', 1)] == [b'2', b'3', b'4']
+    assert await s.get('가', 'w', 0) == b'1'  # 무엇을 골랐든 선희 하나로 읽는다
+    assert [await s.get('나', 'v', 0), await s.get('가', 'v', 1)] == [b'2', b'3']
 
 
 async def test_retries_once(tmp_path, plain_convert):
