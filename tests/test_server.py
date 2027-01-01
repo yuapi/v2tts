@@ -200,3 +200,14 @@ async def test_wav_speed():
     wav, _ = await process.communicate()
     seconds = [OpusSource(await to_opus(wav, ffmpeg, rate)).seconds for rate in (-50, 0, 100)]
     assert seconds == pytest.approx([4, 2, 1], abs=0.15)
+
+
+async def test_own_default_voice(rig):
+    fake, edge, server, speech = rig
+    server._default = 'b'
+    assert await speech.get('글', '', 8) == b'wav:b' and server.find('').id == 'b'
+    assert await speech.get('글', '없어진 id', 8) == b'wav:b'
+    assert await speech.get('글', 'a', 8) == b'wav:a'  # 직접 고른 사람은 그대로
+    fake.voices, fake.answers = [VOICES[0]], [(400, 'unknown_voice')]
+    assert await speech.get('둘', '', 8) == b'wav:a'  # 서버에서 사라지면 서버의 기본 목소리
+    assert server.find('').id == 'a' and not edge.voices

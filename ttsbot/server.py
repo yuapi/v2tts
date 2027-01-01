@@ -61,10 +61,11 @@ def error_code(body: bytes) -> str:
 
 class VoiceServer:
     def __init__(
-        self, url: str, key: str, *, timeout: float = SPEECH_TIMEOUT, recheck: float = RECHECK_SECONDS,
+        self, url: str, key: str, default_voice: str = '', *, timeout: float = SPEECH_TIMEOUT, recheck: float = RECHECK_SECONDS,
     ) -> None:
         self._url = url.rstrip('/')
         self._key = key
+        self._default = default_voice
         self._timeout = timeout
         self._recheck = recheck
         self.ready = False
@@ -161,8 +162,9 @@ class VoiceServer:
 
     def find(self, voice_id: str) -> Voice | None:
         """마지막으로 받은 목록에서 찾은 목소리. 고르지 않았거나 없어진 목소리면 기본 목소리."""
-        match = next((v for v in self._voices if v.id == voice_id), None)
-        return match or next((v for v in self._voices if v.default), None)
+        by_id = {v.id: v for v in self._voices}
+        # 봇에 정해 둔 기본 목소리가 서버에 없으면 서버의 기본 목소리를 쓴다.
+        return by_id.get(voice_id) or by_id.get(self._default) or next((v for v in self._voices if v.default), None)
 
     def gone(self, voice_id: str) -> bool:
         """고른 목소리가 서버 목록에서 사라졌는지. 목록을 모르면 사라졌다고 하지 않는다."""
@@ -175,10 +177,11 @@ class VoiceServer:
         except ServerError:
             if not self.ready:
                 raise
-            return voice_id
-        if not voices or any(v.id == voice_id for v in voices):
-            return voice_id
-        return next((v.id for v in voices if v.default), '')
+            return voice_id or self._default
+        if not voices:
+            return voice_id or self._default
+        voice = self.find(voice_id)
+        return voice.id if voice else ''
 
     async def speak(self, text: str, voice_id: str) -> bytes:
         """WAV 를 돌려준다. voice_id 가 비어 있으면 서버의 기본 목소리로 만든다."""
