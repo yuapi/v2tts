@@ -28,6 +28,12 @@ FALLBACK_VOICE = 'ko-KR-SunHiNeural'
 ATTEMPTS = 2
 # 서버가 다른 앱의 요청을 먼저 처리하면 몇 초 더 걸릴 수 있다.
 FIRST_SOUND_TIMEOUT = 20
+# ffmpeg 가 알아서 스테레오로 바꾸면 소리가 3dB 작아진다. 양쪽에 원래 크기 그대로 넣는다.
+STEREO = 'pan=stereo|c0=c0|c1=c0'
+# 말이 끝나자마자 재생을 끝내면 듣는 쪽에서 말끝이 잘린다.
+TAIL_SECONDS = 0.2
+# 만드는 방법을 바꾸면 올린다. 전에 저장한 음성을 쓰지 않게 된다.
+CACHE_VERSION = '2'
 TRIM_START = 'silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.08'
 OPUS_OUT = ['-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '64k', '-frame_duration', '20', '-f', 'ogg']
 
@@ -100,7 +106,7 @@ async def to_opus(audio: bytes, ffmpeg: str) -> bytes:
     """앞뒤 무음을 잘라 48kHz Ogg Opus 로 바꾼다. 재생할 때는 ffmpeg 를 띄우지 않는다."""
     process = await asyncio.create_subprocess_exec(
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-threads', '1', '-i', 'pipe:0',
-        '-af', f'{TRIM_START},areverse,{TRIM_START},areverse', *OPUS_OUT, 'pipe:1',
+        '-af', f'{TRIM_START},areverse,{TRIM_START},areverse,apad=pad_dur={TAIL_SECONDS},{STEREO}', *OPUS_OUT, 'pipe:1',
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -117,23 +123,27 @@ async def to_opus(audio: bytes, ffmpeg: str) -> bytes:
 async def stream_opus(pcm: AsyncIterator[bytes], ffmpeg: str, sound: Sound) -> None:
     """24kHz 16비트 모노 PCM 을 오는 대로 Ogg Opus 로 바꿔 sound 에 붙인다.
 
-    빠르기와 소리는 서버가 정한 그대로 둔다. PCM 이 중간에 끊기면 받은 데까지 붙인 뒤 오류를 낸다.
+    빠르기, 크기, 앞뒤 길이는 서버가 정한 그대로 두고 끝에 무음만 조금 붙인다. PCM 이 중간에 끊기면 받은 데까지 붙인 뒤 오류를 낸다.
     """
     process = await asyncio.create_subprocess_exec(
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-threads', '1',
         # 입력 형식을 알려 주고, 출력은 기본값인 1초씩 모으지 않고 20ms 마다 내보내게 한다.
         '-probesize', '32', '-analyzeduration', '0', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0',
-        '-af', TRIM_START, *OPUS_OUT, '-page_duration', '20000', '-flush_packets', '1', 'pipe:1',
+        '-af', STEREO, *OPUS_OUT, '-page_duration', '20000', '-flush_packets', '1', 'pipe:1',
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
 
     async def feed() -> None:
+        size = 0
         try:
             async with aclosing(pcm):
                 async for chunk in pcm:
+                    size += len(chunk)
                     process.stdin.write(chunk)
                     await process.stdin.drain()
         finally:
+            if size:  # 마지막 조각을 20ms(960바이트)로 채우고 무음을 덧붙인다.
+                process.stdin.write(bytes(-size % 960 + int(TAIL_SECONDS * 48000)))
             process.stdin.close()
 
     feeder = asyncio.create_task(feed())
@@ -287,7 +297,7 @@ class Speech:
 
 
 def cache_key(engine: str, voice: str, text: str) -> str:
-    return hashlib.sha256('\0'.join([engine, voice, text]).encode()).hexdigest()
+    return hashlib.sha256('\0'.join([CACHE_VERSION, engine, voice, text]).encode()).hexdigest()
 
 
 def server_key(server: VoiceServer, voice_id: str, text: str) -> str:

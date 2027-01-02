@@ -101,7 +101,7 @@ async def test_real_conversion():
     mp3, _ = await process.communicate()
     sound = Sound.from_ogg(await to_opus(mp3, ffmpeg))
     source = SoundSource(sound)
-    assert 1.0 <= sound.seconds <= 1.4
+    assert 1.2 <= sound.seconds <= 1.5
     assert source.is_opus() and not source.read().startswith(b'Opus')
 
 

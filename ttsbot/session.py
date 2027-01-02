@@ -19,6 +19,8 @@ STUCK_SECONDS = 60
 ENCRYPTION_SECONDS = 5
 # 연결이 끊겨 재생 스레드가 이만큼 나아가지 못하면 그 글은 포기한다.
 STALL_SECONDS = 30
+# discord.py 는 재생을 끝낼 때 무음 5조각(0.1초)을 한꺼번에 보낸다. 바로 이어서 틀면 그만큼 밀려서 빨라진다.
+SETTLE_SECONDS = 0.1
 
 
 class VoiceLink(discord.VoiceClient):
@@ -94,6 +96,7 @@ class Session:
         self._down_since: float | None = None
         self._retry_at = 0.0
         self._failures = 0
+        self._play_after = 0.0
         self._arriving: asyncio.Task | None = None
         self._watcher = asyncio.create_task(self._watch())
 
@@ -140,6 +143,7 @@ class Session:
                 log.warning('재생 중 오류: %s', type(error).__name__)
             loop.call_soon_threadsafe(done.set)
 
+        await asyncio.sleep(self._play_after - time.monotonic())
         link.play(source, after=after)
         try:
             # 전체 길이를 미리 알 수 없어서, 재생이 나아가고 있는지만 본다.
@@ -153,6 +157,7 @@ class Session:
                         raise
         finally:
             link.stop()
+            self._play_after = time.monotonic() + SETTLE_SECONDS
 
     async def _wait_encryption(self, link: VoiceLink) -> None:
         try:

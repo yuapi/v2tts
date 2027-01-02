@@ -1,6 +1,8 @@
 """가짜 TTS 서버로 요청 형식, 오류 처리, 폴백, 복귀를 확인한다."""
+import array
 import asyncio
 import logging
+import math
 import socket
 
 import pytest
@@ -239,7 +241,7 @@ async def test_plays_before_everything_is_made(live):
     assert not sound.done and 0.8 < sound.seconds < 1.1
     more.set()
     await sound.maker
-    assert sound.seconds == pytest.approx(2, abs=0.1) and not sound.error
+    assert sound.seconds == pytest.approx(2.2, abs=0.05) and not sound.error
     again = await speech.get('글', 'a')
     assert again.packets == sound.packets and len(fake.spoken) == 1 and not edge.voices
 
@@ -254,7 +256,7 @@ async def test_cut_after_start_ends_there(live):
     fake.stream = stream
     sound = await speech.get('글', 'a')
     await sound.maker
-    assert sound.done and sound.error and 0.8 < sound.seconds < 1.1
+    assert sound.done and sound.error and 1.1 < sound.seconds < 1.3
     assert not edge.voices and len(fake.spoken) == 1
     assert not list(speech._cache._folder.iterdir())  # 잘린 음성은 저장하지 않는다
 
@@ -293,15 +295,32 @@ async def test_skip_before_first_sound_cancels_request(live):
     assert task.cancelled() and server.ready and not edge.voices
 
 
-async def test_server_speed_is_kept(live):
+async def decode(ogg):
+    """왼쪽 소리만 48kHz 표본으로 푼다."""
+    process = await asyncio.create_subprocess_exec(
+        find_ffmpeg(), '-loglevel', 'error', '-i', 'pipe:0', '-af', 'pan=mono|c0=c0', '-f', 's16le', 'pipe:1',
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    out, _ = await process.communicate(bytes(ogg))
+    return array.array('h', out)
+
+
+async def test_sound_is_same_as_server(live):
+    """빠르기와 크기가 그대로이고, 20ms 가 안 되는 끝까지 나온 뒤 무음이 이어진다."""
     fake, _, _, speech = live
+    count = 24000 + 101
+    pcm = array.array('h', [round(8000 * math.sin(i * 2 * math.pi * 440 / 24000)) for i in range(count)])
 
     async def stream(request, response):
-        await response.write(tone(2))
+        await response.write(pcm.tobytes())
     fake.stream = stream
     sound = await speech.get('글', 'a')
     await sound.maker
-    assert sound.seconds == pytest.approx(2, abs=0.05)
+    heard_pcm = await decode(sound.ogg)
+    loud = [i for i, v in enumerate(heard_pcm) if abs(v) > 1000]
+    assert (loud[-1] - loud[0]) / 48000 == pytest.approx(count / 24000, abs=0.005)
+    middle = heard_pcm[20000:30000]
+    assert math.sqrt(sum(v * v for v in middle) / len(middle)) == pytest.approx(8000 / math.sqrt(2), rel=0.05)
+    assert 0.19 < (len(heard_pcm) - loud[-1]) / 48000 < 0.26
 
 
 async def test_saved_audio_is_used_only_that_day(rig, monkeypatch):
