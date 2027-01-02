@@ -12,8 +12,8 @@ def fake_ogg(packet):
     return b'OggS' + bytes(22) + bytes([1, len(packet)]) + packet
 
 
-async def heard(speech, text, voice, rate):
-    sound = await speech.get(text, voice, rate)
+async def heard(speech, text, voice):
+    sound = await speech.get(text, voice)
     if sound.maker:
         await sound.maker  # 끝까지 받아야 저장된다
     return b''.join(sound.packets)
@@ -25,7 +25,7 @@ class FakeEngine:
     def __init__(self, *results):
         self.results, self.calls = list(results), 0
 
-    async def fetch(self, text, voice, rate):
+    async def fetch(self, text, voice):
         self.calls += 1
         result = self.results.pop(0)
         if result == 'hang':
@@ -47,23 +47,23 @@ def speech(tmp_path, engine, **kw):
 
 
 async def test_cache_reuse(tmp_path, plain_convert):
-    engine = FakeEngine(b'1', b'2', b'3')
+    engine = FakeEngine(b'1', b'2')
     s = speech(tmp_path, engine)
-    assert await heard(s, '가', 'v', 0) == await heard(s, '가', 'v', 0) == b'1'
+    assert await heard(s, '가', 'v') == await heard(s, '가', 'v') == b'1'
     assert engine.calls == 1
-    assert await heard(s, '가', 'w', 0) == b'1'  # 무엇을 골랐든 선희 하나로 읽는다
-    assert [await heard(s, '나', 'v', 0), await heard(s, '가', 'v', 1)] == [b'2', b'3']
+    assert await heard(s, '가', 'w') == b'1'  # 무엇을 골랐든 선희 하나로 읽는다
+    assert await heard(s, '나', 'v') == b'2'
 
 
 async def test_retries_once(tmp_path, plain_convert):
     engine = FakeEngine(OSError(), b'ok')
-    assert await heard(speech(tmp_path, engine), '가', 'v', 0) == b'ok'
+    assert await heard(speech(tmp_path, engine), '가', 'v') == b'ok'
 
 
 async def test_gives_up_without_leaking_text(tmp_path, plain_convert):
     engine = FakeEngine(OSError('비밀 글'), OSError('비밀 글'), b'never')
     with pytest.raises(SpeechError) as caught:
-        await speech(tmp_path, engine).get('비밀 글', 'v', 0)
+        await speech(tmp_path, engine).get('비밀 글', 'v')
     assert engine.calls == 2 and '비밀' not in str(caught.value)
     assert not list(tmp_path.iterdir())
 
@@ -71,7 +71,7 @@ async def test_gives_up_without_leaking_text(tmp_path, plain_convert):
 async def test_timeout(tmp_path, plain_convert):
     engine = FakeEngine('hang', 'hang')
     with pytest.raises(SpeechError, match='TimeoutError'):
-        await speech(tmp_path, engine, timeout=0.02).get('가', 'v', 0)
+        await speech(tmp_path, engine, timeout=0.02).get('가', 'v')
     assert engine.calls == 2
 
 
@@ -126,10 +126,10 @@ async def test_azure_request():
     port = site._server.sockets[0].getsockname()[1]
     try:
         engine = AzureEngine('key', 'r', url=f'http://127.0.0.1:{port}/')
-        assert await engine.fetch('a < b & c', 'ko-KR-SunHiNeural', 8) == b'mp3'
+        assert await engine.fetch('a < b & c', 'ko-KR-SunHiNeural') == b'mp3'
     finally:
         await runner.cleanup()
-    assert seen['key'] == 'key' and 'a &lt; b &amp; c' in seen['body'] and 'rate="+8%"' in seen['body']
+    assert seen['key'] == 'key' and 'a &lt; b &amp; c' in seen['body']
 
 
 def test_engine_choice():

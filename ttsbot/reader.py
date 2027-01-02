@@ -16,7 +16,6 @@ QUEUE_LIMIT = 20
 class Job:
     text: str = field(repr=False)
     voice: str
-    rate: int
     writer: Any = None
     audio: asyncio.Task | None = field(default=None, repr=False)
 
@@ -32,7 +31,7 @@ class Job:
 class Reader:
     def __init__(
         self,
-        make: Callable[[str, str, int], Awaitable[Sound]],
+        make: Callable[[str, str], Awaitable[Sound]],
         arrive: Callable[[Any], Awaitable[None]],
         play: Callable[[Sound], Awaitable[None]],
         limit: int = QUEUE_LIMIT,
@@ -46,11 +45,11 @@ class Reader:
         self._current: asyncio.Task | None = None
         self._worker = asyncio.create_task(self._run())
 
-    def submit(self, text: str, voice: str, rate: int, writer: Any = None) -> bool:
+    def submit(self, text: str, voice: str, writer: Any = None) -> bool:
         """대기열이 가득 차면 새 글을 버리고 False 를 돌려준다."""
         if len(self._waiting) >= self._limit:
             return False
-        self._waiting.append(Job(text, voice, rate, writer))
+        self._waiting.append(Job(text, voice, writer))
         self._prepare_next()
         self._wake.set()
         return True
@@ -78,7 +77,7 @@ class Reader:
 
     def _prepare(self, job: Job) -> asyncio.Task:
         if job.audio is None:
-            job.audio = asyncio.create_task(self._make(job.text, job.voice, job.rate))
+            job.audio = asyncio.create_task(self._make(job.text, job.voice))
             # 기다리는 쪽이 없어진 뒤 실패해도 경고가 남지 않게 결과를 꺼내 둔다.
             job.audio.add_done_callback(lambda t: t.cancelled() or t.exception())
         return job.audio

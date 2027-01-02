@@ -42,13 +42,13 @@ async def test_only_chosen_channel_with_own_voice(config):
     got = []
     bot.sessions[1] = NS(reader=NS(submit=lambda *a: got.append(a) or True))
     bot.channels.set(1, 5)
-    bot.prefs.set(7, 'id1', 20)
+    bot.prefs.set(7, 'id1')
     await bot.on_message(message('하나'))
     await bot.on_message(message('둘', channel=NS(id=6)))
     await bot.on_message(message('셋', guild=None))
     await bot.on_message(message('넷', author=NS(id=8, bot=False, voice=None)))
-    assert [g[:3] for g in got] == [('하나', 'id1', 20)]
-    assert got[0][3].id == 7
+    assert [g[:2] for g in got] == [('하나', 'id1')]
+    assert got[0][2].id == 7
 
 
 async def test_commands_and_least_privilege(config):
@@ -63,10 +63,9 @@ async def test_commands_and_least_privilege(config):
 
 def test_prefs_survive_restart(tmp_path):
     path = tmp_path / 'voices.json'
-    assert Prefs(path).get(1) == ('', 8)
-    Prefs(path).set(1, voice='id1')
-    Prefs(path).set(1, rate=0)
-    assert Prefs(path).get(1) == ('id1', 0)
+    assert Prefs(path).get(1) == ''
+    Prefs(path).set(1, 'id1')
+    assert Prefs(path).get(1) == 'id1'
 
 
 def test_secrets_not_shown(tmp_path, monkeypatch):
@@ -111,7 +110,7 @@ async def test_status_explains(config):
 def test_old_edge_voice_becomes_server_default(tmp_path):
     path = tmp_path / 'voices.json'
     path.write_text('{"1": {"voice": "ko-KR-InJoonNeural", "rate": 20}}')
-    assert Prefs(path).get(1) == ('', 20)
+    assert Prefs(path).get(1) == ''
 
 
 def reply(**kw):
@@ -136,9 +135,9 @@ async def test_voice_menu_shows_name_and_saves_id(config):
     bot.server.voices_soon, bot.server._voices, bot.server.ready = soon, voices, True
     command = bot.tree.get_command('목소리')
     interaction, sent = reply()
-    await command.callback(interaction, 20)
+    await command.callback(interaction)
     text, view = sent[-1]
-    assert '하나 · 밝음, 빠르기 +20%' in text
+    assert '하나 · 밝음' in text and '빠르기' not in text
     assert options(view) == [('하나', '밝음', 'id1', True), ('두리', None, 'id2', False)]
 
     async def choose(voice_id):
@@ -146,18 +145,18 @@ async def test_voice_menu_shows_name_and_saves_id(config):
         await view.children[0].callback(pick)
         return got[-1]
     text, _ = await choose('id2')
-    assert bot.prefs.get(7) == ('id2', 20) and '두리' in text and 'id2' not in text
+    assert bot.prefs.get(7) == 'id2' and '두리' in text and 'id2' not in text
     assert [o[3] for o in options(view)] == [False, True]
     voices.append(Voice('id3', '새로'))
     text, _ = await choose('사라진 id')
-    assert bot.prefs.get(7)[0] == 'id2' and '없어졌어요' in text and len(options(view)) == 3
+    assert bot.prefs.get(7) == 'id2' and '없어졌어요' in text and len(options(view)) == 3
     voices += [Voice(f'x{i}', f'x{i}') for i in range(30)]
     await choose('id1')
     assert [len(menu.options) for menu in view.children] == [25, 8]
 
     bot.server.ready = False
-    assert (await choose('id2'))[0] == '지금은 목소리를 고를 수 없어요.' and bot.prefs.get(7)[0] == 'id1'
-    await command.callback(interaction, None)
+    assert (await choose('id2'))[0] == '지금은 목소리를 고를 수 없어요.' and bot.prefs.get(7) == 'id1'
+    await command.callback(interaction)
     text, view = sent[-1]
     assert '선희로 읽어요' in text and '고를 수 없어요' in text and view is None
 
@@ -172,7 +171,7 @@ async def test_gone_voice_is_told_once(config):
     bot = TTSBot(config)
     bot.sessions[1] = NS(reader=NS(submit=lambda *a: True))
     bot.channels.set(1, 5)
-    bot.prefs.set(7, 'old', 0)
+    bot.prefs.set(7, 'old')
     told = []
 
     async def send(text):
@@ -189,9 +188,8 @@ async def test_gone_voice_is_told_once(config):
     await bot.on_message(message(author=author))
     await bot.on_message(message(author=author))
     assert len(told) == 1 and '다시 골라' in told[0]
-    assert bot.prefs.get(7) == ('old', 0) and not Prefs(config.data_dir / 'voices.json').tell_gone_once(7)
+    assert bot.prefs.get(7) == 'old' and not Prefs(config.data_dir / 'voices.json').tell_gone_once(7)
     assert '다시 골라' in status_text(bot, NS(id=1), NS(id=7, voice=None))
-    bot.prefs.set(7, rate=5)
     assert not bot.prefs.tell_gone_once(7)
     bot.prefs.set(7, 'id1')
     assert '다시 골라' not in status_text(bot, NS(id=1), NS(id=7, voice=None))
