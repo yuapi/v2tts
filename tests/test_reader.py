@@ -21,7 +21,7 @@ class Fake:
         self.aborted = []
         self.gate = asyncio.Semaphore(0)
 
-    async def make(self, text, voice, rate):
+    async def make(self, text, voice):
         self.made.append(text)
         if text == '실패':
             raise RuntimeError
@@ -55,7 +55,7 @@ async def settle():
 async def setup():
     fake = Fake()
     reader = Reader(fake.make, fake.arrive, fake.play)
-    yield fake, reader, lambda *texts: [reader.submit(t, 'v', 0) for t in texts]
+    yield fake, reader, lambda *texts: [reader.submit(t, 'v') for t in texts]
     await reader.close()
 
 
@@ -145,7 +145,7 @@ async def test_readers_are_independent(setup):
     other_fake = Fake()
     other = Reader(other_fake.make, other_fake.arrive, other_fake.play)
     say('가')
-    other.submit('나', 'v', 0)
+    other.submit('나', 'v')
     await settle()
     assert (fake.played, other_fake.played) == (['가'], ['나'])
     await other.close()
@@ -153,8 +153,8 @@ async def test_readers_are_independent(setup):
 
 async def test_goes_to_each_writer_only_on_their_turn(setup):
     fake, reader, _ = setup
-    reader.submit('가', 'v', 0, '철수')
-    reader.submit('나', 'v', 0, '영희')
+    reader.submit('가', 'v', '철수')
+    reader.submit('나', 'v', '영희')
     await settle()
     assert fake.arrived == ['철수']
     fake.finish()
@@ -164,7 +164,7 @@ async def test_goes_to_each_writer_only_on_their_turn(setup):
 
 async def test_unreachable_writer_does_not_block(setup):
     fake, reader, _ = setup
-    reader.submit('가', 'v', 0, '못 감')
-    reader.submit('나', 'v', 0, '영희')
+    reader.submit('가', 'v', '못 감')
+    reader.submit('나', 'v', '영희')
     await settle()
     assert fake.played == ['나']
