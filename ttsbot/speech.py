@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 import shutil
+import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
@@ -24,7 +25,6 @@ log = logging.getLogger(__name__)
 
 # 서버를 못 쓸 때의 목소리. 사용자가 무엇을 골랐든 이것으로 읽는다. 이름은 edge-tts 와 Azure 가 같다.
 FALLBACK_VOICE = 'ko-KR-SunHiNeural'
-DEFAULT_RATE = 8
 ATTEMPTS = 2
 # 서버가 다른 앱의 요청을 먼저 처리하면 몇 초 더 걸릴 수 있다.
 FIRST_SOUND_TIMEOUT = 20
@@ -39,15 +39,15 @@ class SpeechError(Exception):
 class Engine(Protocol):
     name: str
 
-    async def fetch(self, text: str, voice: str, rate: int) -> bytes: ...
+    async def fetch(self, text: str, voice: str) -> bytes: ...
 
 
 class EdgeEngine:
     name = 'edge'
 
-    async def fetch(self, text: str, voice: str, rate: int) -> bytes:
+    async def fetch(self, text: str, voice: str) -> bytes:
         audio = bytearray()
-        async for chunk in edge_tts.Communicate(text, voice, rate=f'{rate:+d}%').stream():
+        async for chunk in edge_tts.Communicate(text, voice).stream():
             if chunk['type'] == 'audio':
                 audio += chunk['data']
         return bytes(audio)
@@ -62,10 +62,10 @@ class AzureEngine:
         self._key = key
         self._url = url or f'https://{region}.tts.speech.microsoft.com/cognitiveservices/v1'
 
-    async def fetch(self, text: str, voice: str, rate: int) -> bytes:
+    async def fetch(self, text: str, voice: str) -> bytes:
         ssml = (
             '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="ko-KR">'
-            f'<voice name={quoteattr(voice)}><prosody rate="{rate:+d}%">{escape(text)}</prosody></voice></speak>'
+            f'<voice name={quoteattr(voice)}>{escape(text)}</voice></speak>'
         )
         headers = {
             'Ocp-Apim-Subscription-Key': self._key,
@@ -114,17 +114,16 @@ async def to_opus(audio: bytes, ffmpeg: str) -> bytes:
     return out
 
 
-async def stream_opus(pcm: AsyncIterator[bytes], ffmpeg: str, rate: int, sound: Sound) -> None:
+async def stream_opus(pcm: AsyncIterator[bytes], ffmpeg: str, sound: Sound) -> None:
     """24kHz 16비트 모노 PCM 을 오는 대로 Ogg Opus 로 바꿔 sound 에 붙인다.
 
-    rate 는 음높이를 그대로 두고 빠르기만 바꾸는 값(%)이다. PCM 이 중간에 끊기면 받은 데까지 붙인 뒤 오류를 낸다.
+    빠르기와 소리는 서버가 정한 그대로 둔다. PCM 이 중간에 끊기면 받은 데까지 붙인 뒤 오류를 낸다.
     """
-    tempo = f',atempo={1 + rate / 100:.2f}' if rate else ''
     process = await asyncio.create_subprocess_exec(
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-threads', '1',
         # 입력 형식을 알려 주고, 출력은 기본값인 1초씩 모으지 않고 20ms 마다 내보내게 한다.
         '-probesize', '32', '-analyzeduration', '0', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', 'pipe:0',
-        '-af', f'{TRIM_START}{tempo}', *OPUS_OUT, '-page_duration', '20000', '-flush_packets', '1', 'pipe:1',
+        '-af', TRIM_START, *OPUS_OUT, '-page_duration', '20000', '-flush_packets', '1', 'pipe:1',
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
 
@@ -209,33 +208,33 @@ class Speech:
         self._first_sound = first_sound
         self._ffmpeg = ffmpeg or find_ffmpeg()
 
-    async def get(self, text: str, voice: str, rate: int) -> Sound:
+    async def get(self, text: str, voice: str) -> Sound:
         """첫 소리가 나오면 돌아온다. voice 는 서버의 목소리 id 이고, 비어 있으면 기본 목소리다."""
         if self._server and self._server.ready:
             try:
-                return await self._from_server(self._server, text, voice, rate)
+                return await self._from_server(self._server, text, voice)
             except NothingToRead:
                 raise
             except Exception as error:
                 log.warning('목소리 서버 대신 %s 로 만들어요: %s', self._engine.name, reason_of(error))
-        return Sound.from_ogg(await self._from_engine(text, rate))
+        return Sound.from_ogg(await self._from_engine(text))
 
-    async def _from_server(self, server: VoiceServer, text: str, voice: str, rate: int) -> Sound:
+    async def _from_server(self, server: VoiceServer, text: str, voice: str) -> Sound:
         voice = await server.pick(voice)
-        key = server_key(server, voice, rate, text)
+        key = server_key(server, voice, text)
         if key and (cached := self._cache.get(key)) is not None:
             return Sound.from_ogg(cached)
         try:
-            return await self._start(server, text, voice, rate, key)
+            return await self._start(server, text, voice, key)
         except UnknownVoice:
             default = await server.pick('', refresh=True)
             voice = '' if default == voice else default
-            return await self._start(server, text, voice, rate, server_key(server, voice, rate, text))
+            return await self._start(server, text, voice, server_key(server, voice, text))
 
-    async def _start(self, server: VoiceServer, text: str, voice: str, rate: int, key: str) -> Sound:
+    async def _start(self, server: VoiceServer, text: str, voice: str, key: str) -> Sound:
         """만들기를 시작하고 첫 소리까지만 기다린다. 그 전에 실패하면 오류를 내서 폴백할 수 있게 한다."""
         sound = Sound()
-        sound.maker = asyncio.create_task(self._make(server, text, voice, rate, key, sound))
+        sound.maker = asyncio.create_task(self._make(server, text, voice, key, sound))
         try:
             async with asyncio.timeout(self._first_sound):
                 await sound.ready.wait()
@@ -249,10 +248,10 @@ class Speech:
             raise sound.error or SpeechError('빈 음성')
         return sound
 
-    async def _make(self, server: VoiceServer, text: str, voice: str, rate: int, key: str, sound: Sound) -> None:
+    async def _make(self, server: VoiceServer, text: str, voice: str, key: str, sound: Sound) -> None:
         error = None
         try:
-            await stream_opus(server.speak(text, voice), self._ffmpeg, rate, sound)
+            await stream_opus(server.speak(text, voice), self._ffmpeg, sound)
         except Exception as caught:
             error = caught
             if sound.packets:
@@ -262,8 +261,8 @@ class Speech:
         if key and not error and sound.packets:
             self._save(key, bytes(sound.ogg))
 
-    async def _from_engine(self, text: str, rate: int) -> bytes:
-        key = cache_key(self._engine.name, FALLBACK_VOICE, rate, text)
+    async def _from_engine(self, text: str) -> bytes:
+        key = cache_key(self._engine.name, FALLBACK_VOICE, text)
         cached = self._cache.get(key)
         if cached is not None:
             return cached
@@ -271,7 +270,7 @@ class Speech:
         for _ in range(ATTEMPTS):
             try:
                 async with asyncio.timeout(self._timeout):
-                    audio = await to_opus(await self._engine.fetch(text, FALLBACK_VOICE, rate), self._ffmpeg)
+                    audio = await to_opus(await self._engine.fetch(text, FALLBACK_VOICE), self._ffmpeg)
                 break
             except Exception as error:
                 reason = reason_of(error)
@@ -287,19 +286,20 @@ class Speech:
             log.warning('음성을 저장하지 못했어요: %s', type(error).__name__)
 
 
-def cache_key(engine: str, voice: str, rate: int, text: str) -> str:
-    return hashlib.sha256('\0'.join([engine, voice, str(rate), text]).encode()).hexdigest()
+def cache_key(engine: str, voice: str, text: str) -> str:
+    return hashlib.sha256('\0'.join([engine, voice, text]).encode()).hexdigest()
 
 
-def server_key(server: VoiceServer, voice_id: str, rate: int, text: str) -> str:
+def server_key(server: VoiceServer, voice_id: str, text: str) -> str:
     """같은 id 라도 이름이나 설명이 바뀌면 다른 목소리로 보고 새로 만든다.
 
+    서버가 빠르기나 소리를 다듬을 수 있어서 날짜도 넣는다. 저장한 음성은 그날까지만 쓴다.
     목록에 없어서 어떤 목소리인지 모르면 빈 문자열이고, 음성을 저장하지 않는다.
     """
     voice = server.find(voice_id)
     if not voice or voice.id != voice_id:
         return ''
-    return cache_key('server', '\0'.join([voice.id, voice.name, voice.description]), rate, text)
+    return cache_key('server', '\0'.join([voice.id, voice.name, voice.description, time.strftime('%F')]), text)
 
 
 def reason_of(error: Exception) -> str:

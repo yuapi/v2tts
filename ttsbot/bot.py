@@ -103,8 +103,8 @@ class TTSBot(discord.Client):
         session = self.sessions.get(guild.id)
         if not session:
             session = self.sessions[guild.id] = Session(guild, self.speech, self._forget, self.lock(guild.id))
-        voice, rate = self.prefs.get(message.author.id)
-        if not session.reader.submit(text, voice, rate, message.author):
+        voice = self.prefs.get(message.author.id)
+        if not session.reader.submit(text, voice, message.author):
             log.info('대기열이 가득 차서 새 글을 버렸어요.')
         await self._tell_if_gone(message.author, voice)
 
@@ -158,7 +158,7 @@ def gone_note(bot: TTSBot, voice_id: str) -> str:
 
 def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
     channel_id = bot.channels.get(guild.id)
-    voice, rate = bot.prefs.get(user.id)
+    voice = bot.prefs.get(user.id)
     if not channel_id:
         note = '`/채널지정`으로 읽을 채널을 먼저 정해 주세요.'
     elif not user.voice or not user.voice.channel:
@@ -167,15 +167,15 @@ def status_text(bot: TTSBot, guild: discord.Guild, user: discord.Member) -> str:
         note = channel_problem(user.voice.channel) or '지금 글을 쓰면 읽어 줄 수 있어요.'
     return '\n'.join([
         f'읽을 채널: {f"<#{channel_id}>" if channel_id else "없음"}',
-        f'내 목소리: {voice_label(bot, voice)}, 빠르기 {rate:+d}%{gone_note(bot, voice)}',
+        f'내 목소리: {voice_label(bot, voice)}{gone_note(bot, voice)}',
         note,
         bot.privacy,
     ])
 
 
 def voice_text(bot: TTSBot, user_id: int) -> str:
-    voice, rate = bot.prefs.get(user_id)
-    return f'내 목소리: {voice_label(bot, voice)}, 빠르기 {rate:+d}%{gone_note(bot, voice)}'
+    voice = bot.prefs.get(user_id)
+    return f'내 목소리: {voice_label(bot, voice)}{gone_note(bot, voice)}'
 
 
 class VoiceMenu(discord.ui.View):
@@ -192,7 +192,7 @@ class VoiceMenu(discord.ui.View):
 
     def _fill(self, voices: list[Voice], user_id: int) -> None:
         self.clear_items()
-        using = self._bot.server.find(self._bot.prefs.get(user_id)[0])
+        using = self._bot.server.find(self._bot.prefs.get(user_id))
         # 메뉴 하나에 25개, 메시지 하나에 메뉴 5개까지 넣을 수 있다.
         for start in range(0, min(len(voices), 125), 25):
             menu = discord.ui.Select(placeholder='목소리를 골라 주세요', options=[
@@ -274,14 +274,10 @@ def add_commands(bot: TTSBot) -> None:
         await interaction.response.send_message(
             '지금 읽던 글을 넘겼어요.' if skipped else '지금 읽고 있는 글이 없어요.', ephemeral=not skipped)
 
-    @tree.command(name='목소리', description='내 글을 읽을 목소리와 빠르기를 골라요.')
+    @tree.command(name='목소리', description='내 글을 읽을 목소리를 골라요.')
     @app_commands.guild_only()
-    @app_commands.rename(rate='빠르기')
-    @app_commands.describe(rate='빠르기(%). 0이 보통, 기본은 8이에요. 목소리는 명령을 보내면 고를 수 있어요.')
-    async def voice(interaction: discord.Interaction, rate: app_commands.Range[int, -50, 100] | None = None) -> None:
+    async def voice(interaction: discord.Interaction) -> None:
         voices = await bot.server.voices_soon() if bot.server else []
-        if rate is not None:
-            bot.prefs.set(interaction.user.id, rate=rate)
         text = voice_text(bot, interaction.user.id)
         if not voices:
             await interaction.response.send_message(f'{text}\n{NO_VOICES}', ephemeral=True)
